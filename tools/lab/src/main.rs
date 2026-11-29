@@ -86,9 +86,14 @@ fn outline(
     let hud = Hud::cook(ship, cache)?;
     let view = View {
         eye: [x, y, z],
+        seat: None,
         vertical_fov: fov,
         viewport: [img.width() as f32, img.height() as f32],
     };
+    match hud.seat(None) {
+        Some(s) => println!("looking along {}", s.port),
+        None => bail!("{ship}: no pilot seat among {} seats", hud.seats.len()),
+    }
     let placed: Vec<OnScreen> = hud
         .locate(&view)
         .into_iter()

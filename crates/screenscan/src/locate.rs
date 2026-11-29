@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 
 /// Bumped when a cooked [`Hud`] gains something or its values change.
-const COOK: u32 = 2;
+const COOK: u32 = 3;
 
 /// The kind's name alone (`Shape`, not `Shape { svg: ... }`).
 fn kind_name(kind: &sc_holotable::ui::WidgetKind) -> String {
@@ -43,6 +43,26 @@ pub struct Hud {
     /// The build it was cooked from (`LIVE-4.10.3...`).
     pub build: String,
     pub cards: Vec<Card>,
+    /// The ship's seats: the view looks along the seat the player sits in.
+    pub seats: Vec<Seat>,
+}
+
+/// A seat and the frame its occupant looks along.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Seat {
+    /// The port path from the hull (`hardpoint_seat_pilot`).
+    pub port: String,
+    /// The seat's actor bone in the seated pose, in the ship's frame: a
+    /// row-major 3×4 transform whose +y is the way the occupant faces (free
+    /// look centred), +z up, +x right.
+    pub frame: [[f32; 4]; 3],
+}
+
+impl Seat {
+    /// Whether this is a pilot seat (by its port name).
+    pub fn is_pilot(&self) -> bool {
+        self.port.to_ascii_lowercase().contains("seat_pilot")
+    }
 }
 
 /// One card of the HUD's root scene and what it hosts: a flat plane fixed
@@ -90,11 +110,13 @@ pub enum Place {
 }
 
 /// The player's view of the ship: the eye in the ship's frame, looking
-/// along the ship's +y.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// along the seat they sit in.
+#[derive(Debug, Clone, PartialEq)]
 pub struct View {
     /// Metres, ship frame.
     pub eye: [f32; 3],
+    /// The seat's [`Seat::port`]; `None`: the pilot seat.
+    pub seat: Option<String>,
     /// The rendered vertical field of view, degrees (for a pilot seat the
     /// larger of the player's setting and the seat's request, within the
     /// game's limits).
@@ -122,17 +144,21 @@ pub struct ScreenRect {
 }
 
 impl Hud {
+    /// The seat a [`View`] names, or the pilot seat.
+    pub fn seat(&self, port: Option<&str>) -> Option<&Seat> {
+        match port {
+            Some(p) => self.seats.iter().find(|s| s.port == p),
+            None => self.seats.iter().find(|s| s.is_pilot()),
+        }
+    }
+
     /// Every element of every card on screen for `view`; elements behind
-    /// the eye are left out.
+    /// the eye are left out. Empty when the view's seat isn't in this ship.
     pub fn locate(&self, view: &View) -> Vec<OnScreen<'_>> {
-        let camera = Camera {
-            position: view.eye,
-            right: [1.0, 0.0, 0.0],
-            up: [0.0, 0.0, 1.0],
-            forward: [0.0, 1.0, 0.0],
-            vertical_fov: view.vertical_fov,
-            viewport: view.viewport,
+        let Some(seat) = self.seat(view.seat.as_deref()) else {
+            return Vec::new();
         };
+        let camera = Camera::along(&seat.frame, view.eye, view.vertical_fov, view.viewport);
         let mut out = Vec::new();
         for card in &self.cards {
             let surface = Surface {
@@ -262,10 +288,21 @@ impl Hud {
         if cards.is_empty() {
             return Err(Error::NoHud(format!("{ship}: no HUD card in {build}")));
         }
+        let seats = hull
+            .placements
+            .iter()
+            .filter_map(|p| {
+                Some(Seat {
+                    port: p.path.clone(),
+                    frame: p.sit?,
+                })
+            })
+            .collect();
         let hud = Hud {
             ship: ship.to_string(),
             build,
             cards,
+            seats,
         };
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(cache)?;
