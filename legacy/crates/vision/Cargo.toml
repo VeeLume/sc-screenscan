@@ -1,0 +1,17 @@
+[package]
+name = "sc-screenscan-vision"
+description = "Frames, and image tools for reading HUD panels: ink and shadow feature images, rotation, resampled bands, NCC over a whole image via FFT, peaks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Pure on purpose: no capture, no platform code. The only file access is
+# `Frame::open`.
+[dependencies]
+sc-screenscan-glyph = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg"] }
+rustfft = "6"
+realfft = "3"
+thiserror = { workspace = true }

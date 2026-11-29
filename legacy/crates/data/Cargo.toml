@@ -1,0 +1,15 @@
+[package]
+name = "sc-screenscan-data"
+description = "The game data sc-screenscan reads with, from an install through sc-holotable, cached per game build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sc-screenscan = { workspace = true }
+sc-holotable = { workspace = true, features = ["installs", "mining", "locations"] }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

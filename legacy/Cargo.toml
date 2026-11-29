@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/glyph",
+    "crates/vision",
+    "crates/font",
+    "crates/capture",
+    "crates/displayinfo",
+    "crates/mining",
+    "crates/screenscan",
+    "crates/data",
+    "tools/lab",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MIT"
+repository = "https://github.com/VeeLume/sc-screenscan"
+
+[workspace.dependencies]
+sc-screenscan-glyph = { path = "crates/glyph", version = "0.1.0" }
+sc-screenscan-vision = { path = "crates/vision", version = "0.1.0" }
+sc-screenscan-font = { path = "crates/font", version = "0.1.0" }
+sc-screenscan-capture = { path = "crates/capture", version = "0.1.0" }
+sc-screenscan-displayinfo = { path = "crates/displayinfo", version = "0.1.0" }
+sc-screenscan-mining = { path = "crates/mining", version = "0.1.0" }
+sc-screenscan = { path = "crates/screenscan", version = "0.1.0", default-features = false }
+sc-screenscan-data = { path = "crates/data", version = "0.1.0" }
+
+# Game data, only for sc-screenscan-data (and through it the lab).
+sc-holotable = { git = "https://github.com/VeeLume/sc-holotable.git", tag = "sc-holotable/v0.59.0", default-features = false }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+image = { version = "0.25", default-features = false }
+
+[profile.release]
+debug = 1
+
+# A debug DataCore parse is tens of times slower.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The matchers are the hot loops: optimised in debug builds too, so tests
+# over recordings stay fast.
+[profile.dev.package.sc-screenscan-glyph]
+opt-level = 3
+[profile.dev.package.sc-screenscan-vision]
+opt-level = 3

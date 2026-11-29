@@ -1,0 +1,21 @@
+[package]
+name = "sc-screenscan-lab"
+description = "The workbench: read screenshots, recordings and the live game through sc-screenscan, measure it and compare runs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "sc-screenscan-lab"
+path = "src/main.rs"
+
+[dependencies]
+sc-screenscan = { workspace = true, features = ["capture"] }
+sc-screenscan-data = { workspace = true }
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

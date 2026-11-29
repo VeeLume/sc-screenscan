@@ -1,0 +1,18 @@
+[package]
+name = "sc-screenscan-mining"
+description = "Read the ship mining HUD: the SCAN RESULTS panel, the charge arc and the laser throttle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sc-screenscan-glyph = { workspace = true }
+sc-screenscan-vision = { workspace = true }
+sc-screenscan-font = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }

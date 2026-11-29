@@ -1,0 +1,25 @@
+//! Reads Star Citizen's screen, in three layers:
+//!
+//! 1. **Locate** ([`locate`]): where each HUD element is on screen, from the
+//!    game's own data through sc-holotable (layouts, the HUD projector's
+//!    placement, the view), not learned from captures.
+//! 2. **Read**: the plain values an element shows (not yet).
+//! 3. **Cross-check**: values against the game's maths or the caller's data
+//!    (not yet).
+//!
+//! sc-holotable's types stay inside: what this crate hands out is its own.
+
+pub mod locate;
+
+pub use locate::{Card, Element, Hud, OnScreen, Place, ScreenRect, View};
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// Reading the install or its data failed.
+    #[error("game data: {0}")]
+    GameData(String),
+    /// The ship isn't in this build, or has no HUD card.
+    #[error("{0}")]
+    NoHud(String),
+}

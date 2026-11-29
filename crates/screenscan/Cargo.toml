@@ -1,0 +1,14 @@
+[package]
+name = "sc-screenscan"
+description = "Read Star Citizen's screen: HUD elements located from the game's own data, their values read, cross-checked"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sc-holotable = { workspace = true, features = ["installs", "ui", "vehicles", "visuals"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

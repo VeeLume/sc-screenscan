@@ -1,0 +1,22 @@
+[package]
+name = "sc-screenscan"
+description = "Read Star Citizen's screen: the mining HUD and the r_DisplayInfo overlay, as events from a session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["capture"]
+# `Watch`: capture the game window and drive a session (Windows).
+capture = ["dep:sc-screenscan-capture"]
+
+[dependencies]
+sc-screenscan-vision = { workspace = true }
+sc-screenscan-font = { workspace = true }
+sc-screenscan-mining = { workspace = true }
+sc-screenscan-displayinfo = { workspace = true }
+sc-screenscan-capture = { workspace = true, optional = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
