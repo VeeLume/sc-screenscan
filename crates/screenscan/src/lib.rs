@@ -11,7 +11,9 @@
 
 pub mod locate;
 
-pub use locate::{Card, Element, Hud, OnScreen, Place, ScreenRect, Seat, View};
+pub use locate::{
+    Body, Card, Element, EyeFrom, Hud, OnScreen, Place, ScreenRect, Seat, SeatEye, View,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

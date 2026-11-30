@@ -17,14 +17,16 @@ use sc_holotable::asset::{AssetConfig, AssetData, AssetSource, Datacore, Guid, R
 use sc_holotable::install::discover_primary;
 use sc_holotable::items::Items;
 use sc_holotable::ui::{Camera, Canvases, Placement, Rect, Surface, TextSource};
-use sc_holotable::vehicles::{Displays, GeometryPaths, HullGeometry, PortContainers, Vehicles};
+use sc_holotable::vehicles::{
+    Displays, GeometryPaths, HullGeometry, Pilot, PortContainers, Vehicles,
+};
 use sc_holotable::visuals::Visuals;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
 /// Bumped when a cooked [`Hud`] gains something or its values change.
-const COOK: u32 = 3;
+const COOK: u32 = 4;
 
 /// The kind's name alone (`Shape`, not `Shape { svg: ... }`).
 fn kind_name(kind: &sc_holotable::ui::WidgetKind) -> String {
@@ -56,12 +58,56 @@ pub struct Seat {
     /// row-major 3×4 transform whose +y is the way the occupant faces (free
     /// look centred), +z up, +x right.
     pub frame: [[f32; 4]; 3],
+    /// Where a seated player's eye is, per body: `HeadCam` in the seat's
+    /// idle, before the FOV's pull ([`Seat::eye`]).
+    pub eyes: Vec<SeatEye>,
+}
+
+/// A body's eye in a seat, ship frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeatEye {
+    pub body: Body,
+    /// Metres, before the FOV's pull.
+    pub position: [f32; 3],
+    /// The view with free look centred.
+    pub forward: [f32; 3],
+}
+
+/// The character body the player is drawn with: they pick it in the
+/// character customizer, and no record says which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Body {
+    Female,
+    Male,
+}
+
+impl Body {
+    fn data(self) -> sc_holotable::vehicles::Body {
+        match self {
+            Self::Female => sc_holotable::vehicles::Body::Female,
+            Self::Male => sc_holotable::vehicles::Body::Male,
+        }
+    }
 }
 
 impl Seat {
     /// Whether this is a pilot seat (by its port name).
     pub fn is_pilot(&self) -> bool {
         self.port.to_ascii_lowercase().contains("seat_pilot")
+    }
+
+    /// The camera position of `body` seated here at `vertical_fov`
+    /// (rendered, degrees): the game pulls the eye along the view with the
+    /// FOV.
+    pub fn eye(&self, body: Body, vertical_fov: f32) -> Option<[f32; 3]> {
+        let e = self.eyes.iter().find(|e| e.body == body)?;
+        let eye = sc_holotable::vehicles::Eye {
+            position: e.position,
+            forward: e.forward,
+            idle: String::new(),
+            sway: [0.0; 3],
+        };
+        Some(eye.at_fov(vertical_fov))
     }
 }
 
@@ -113,8 +159,7 @@ pub enum Place {
 /// along the seat they sit in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct View {
-    /// Metres, ship frame.
-    pub eye: [f32; 3],
+    pub eye: EyeFrom,
     /// The seat's [`Seat::port`]; `None`: the pilot seat.
     pub seat: Option<String>,
     /// The rendered vertical field of view, degrees (for a pilot seat the
@@ -123,6 +168,16 @@ pub struct View {
     pub vertical_fov: f32,
     /// The captured screen's size, px.
     pub viewport: [f32; 2],
+}
+
+/// Where the eye comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EyeFrom {
+    /// The data's eye for this body in the seat, pulled for the FOV.
+    Body(Body),
+    /// An eye measured on screen (`r_DisplayInfo`'s camera position in the
+    /// ship's zone), ship frame, metres.
+    Measured([f32; 3]),
 }
 
 /// An element placed on screen.
@@ -152,13 +207,23 @@ impl Hud {
         }
     }
 
+    /// The camera position `view` puts in its seat; `None` when the seat
+    /// isn't in this ship or has no eye for the body.
+    pub fn eye(&self, view: &View) -> Option<[f32; 3]> {
+        let seat = self.seat(view.seat.as_deref())?;
+        match view.eye {
+            EyeFrom::Measured(p) => Some(p),
+            EyeFrom::Body(b) => seat.eye(b, view.vertical_fov),
+        }
+    }
+
     /// Every element of every card on screen for `view`; elements behind
-    /// the eye are left out. Empty when the view's seat isn't in this ship.
+    /// the eye are left out. Empty when [`Hud::eye`] has none.
     pub fn locate(&self, view: &View) -> Vec<OnScreen<'_>> {
-        let Some(seat) = self.seat(view.seat.as_deref()) else {
+        let (Some(seat), Some(eye)) = (self.seat(view.seat.as_deref()), self.eye(view)) else {
             return Vec::new();
         };
-        let camera = Camera::along(&seat.frame, view.eye, view.vertical_fov, view.viewport);
+        let camera = Camera::along(&seat.frame, eye, view.vertical_fov, view.viewport);
         let mut out = Vec::new();
         for card in &self.cards {
             let surface = Surface {
@@ -288,13 +353,32 @@ impl Hud {
         if cards.is_empty() {
             return Err(Error::NoHud(format!("{ship}: no HUD card in {build}")));
         }
+        // Each body's skeleton and clips are read once; a body the data
+        // can't read leaves its eyes out.
+        let pilots: Vec<(Body, Pilot)> = [Body::Female, Body::Male]
+            .into_iter()
+            .filter_map(|b| Some((b, Pilot::read(&assets, b.data())?)))
+            .collect();
         let seats = hull
             .placements
             .iter()
             .filter_map(|p| {
+                let frame = p.sit?;
+                let eyes = pilots
+                    .iter()
+                    .filter_map(|(body, pilot)| {
+                        let e = pilot.eye(&assets, p, &visuals)?;
+                        Some(SeatEye {
+                            body: *body,
+                            position: e.position,
+                            forward: e.forward,
+                        })
+                    })
+                    .collect();
                 Some(Seat {
                     port: p.path.clone(),
-                    frame: p.sit?,
+                    frame,
+                    eyes,
                 })
             })
             .collect();

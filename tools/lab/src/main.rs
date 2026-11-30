@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use image::{Rgba, RgbaImage};
-use sc_screenscan::{Hud, OnScreen, Place, View};
+use sc_screenscan::{Body, EyeFrom, Hud, OnScreen, Place, View};
 
 #[derive(Parser)]
 #[command(name = "lab", about = "Run sc-screenscan's layers and show what they see")]
@@ -34,9 +34,13 @@ enum Command {
         /// The rendered vertical FOV, degrees.
         #[arg(long)]
         fov: f32,
-        /// The eye in the ship's frame, metres: x,y,z.
+        /// A measured eye in the ship's frame, metres: x,y,z (r_DisplayInfo's
+        /// Pos in the ship's zone). Without it the data's eye for --body.
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         eye: Vec<f32>,
+        /// The player's body, for the data's eye.
+        #[arg(long, value_enum, default_value = "female")]
+        body: BodyArg,
         /// The outlined image (PNG); default: next to the input.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -45,6 +49,12 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum BodyArg {
+    Female,
+    Male,
 }
 
 fn main() -> Result<()> {
@@ -56,9 +66,18 @@ fn main() -> Result<()> {
             ship,
             fov,
             eye,
+            body,
             out,
             all,
-        } => outline(&cache, &image, &ship, fov, &eye, out, all),
+        } => {
+            let eye = match (&eye[..], body) {
+                ([x, y, z], _) => EyeFrom::Measured([*x, *y, *z]),
+                ([], BodyArg::Female) => EyeFrom::Body(Body::Female),
+                ([], BodyArg::Male) => EyeFrom::Body(Body::Male),
+                _ => bail!("--eye takes x,y,z"),
+            };
+            outline(&cache, &image, &ship, fov, eye, out, all)
+        }
     }
 }
 
@@ -73,27 +92,30 @@ fn outline(
     image: &Path,
     ship: &str,
     fov: f32,
-    eye: &[f32],
+    eye: EyeFrom,
     out: Option<PathBuf>,
     all: bool,
 ) -> Result<()> {
-    let [x, y, z] = eye[..] else {
-        bail!("--eye takes x,y,z");
-    };
     let mut img = image::open(image)
         .with_context(|| format!("reading {}", image.display()))?
         .to_rgba8();
     let hud = Hud::cook(ship, cache)?;
     let view = View {
-        eye: [x, y, z],
+        eye,
         seat: None,
         vertical_fov: fov,
         viewport: [img.width() as f32, img.height() as f32],
     };
-    match hud.seat(None) {
-        Some(s) => println!("looking along {}", s.port),
-        None => bail!("{ship}: no pilot seat among {} seats", hud.seats.len()),
-    }
+    let Some(seat) = hud.seat(None) else {
+        bail!("{ship}: no pilot seat among {} seats", hud.seats.len());
+    };
+    let Some(at) = hud.eye(&view) else {
+        bail!("{ship}: no eye for {eye:?} in {}", seat.port);
+    };
+    println!(
+        "looking along {} from ({:.3}, {:.3}, {:.3}) [{eye:?}]",
+        seat.port, at[0], at[1], at[2]
+    );
     let placed: Vec<OnScreen> = hud
         .locate(&view)
         .into_iter()
