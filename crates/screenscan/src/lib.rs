@@ -10,9 +10,14 @@
 //! sc-holotable's types stay inside: what this crate hands out is its own.
 
 pub mod locate;
+pub mod read;
+pub mod spec;
 
 pub use locate::{
-    Body, Card, Element, EyeFrom, Hud, OnScreen, Place, ScreenRect, Seat, SeatEye, View,
+    Body, Card, Element, EyeFrom, Hud, Located, OnScreen, Place, ScreenRect, Seat, SeatEye, View,
+};
+pub use spec::{
+    Bound, Case, ElementId, HAlign, Mining, NumberFormat, Repeat, TextStyle, VAlign,
 };
 
 #[derive(Debug, thiserror::Error)]

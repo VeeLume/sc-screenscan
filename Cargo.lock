@@ -1141,6 +1141,7 @@ dependencies = [
  "sc-extract",
  "sc-items",
  "sc-items-visuals",
+ "sc-manufacturers",
  "sc-ui",
  "sc-vehicles",
  "serde",
@@ -1176,6 +1177,16 @@ source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.
 dependencies = [
  "sc-extract",
  "sc-items",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "sc-manufacturers"
+version = "0.0.0"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.62.1#dc49177c396ba36a7ac1535dba1fb93cc9eb810b"
+dependencies = [
+ "sc-extract",
  "serde",
  "tracing",
 ]

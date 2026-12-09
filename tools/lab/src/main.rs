@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use image::{Rgba, RgbaImage};
-use sc_screenscan::{Body, EyeFrom, Hud, OnScreen, Place, View};
+use sc_screenscan::{Body, EyeFrom, Hud, OnScreen, View};
 
 #[derive(Parser)]
 #[command(
@@ -143,19 +143,31 @@ fn outline(
     }
     for p in &placed {
         draw(&mut img, p);
-        if let Some(key) = &p.element.key {
-            let r = p.rect;
-            println!(
-                "  {:<44} {:<40} centre ({:.1}, {:.1}) size {:.1}x{:.1}{}",
-                p.element.canvas,
-                key,
-                r.x + r.w / 2.0,
-                r.y + r.h / 2.0,
-                r.w,
-                r.h,
-                if p.element.active { "" } else { "  (inactive)" }
-            );
-        }
+        let e = p.element;
+        // fixed texts by their key, the rest by their name and row
+        let what = match (&e.key, e.repeat) {
+            (Some(key), _) => key.clone(),
+            (None, Some(_)) => format!("{} #{}", leaf(&e.path), p.row + 1),
+            (None, None) => leaf(&e.path).to_string(),
+        };
+        let style = e.text.as_ref().map_or(String::new(), |t| {
+            format!(
+                "  {} {}",
+                t.font.as_deref().unwrap_or("?"),
+                t.px.map_or("?".into(), |v| format!("{:.1}px", v * p.scale[1]))
+            )
+        });
+        let r = p.line(NOMINAL_EMS).unwrap_or(p.rect);
+        println!(
+            "  {:<44} {:<40} at ({:.1}, {:.1}) size {:.1}x{:.1}{style}{}",
+            e.canvas,
+            what,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            if e.active { "" } else { "  (inactive)" }
+        );
     }
     let out = out.unwrap_or_else(|| image.with_extension("outline.png"));
     img.save(&out)
@@ -186,18 +198,27 @@ fn colour(p: &OnScreen) -> Rgba<u8> {
     }
 }
 
+/// The width drawn for a text whose width its content decides, em.
+const NOMINAL_EMS: f32 = 6.0;
+
+/// A path's last step.
+fn leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 fn draw(img: &mut RgbaImage, p: &OnScreen) {
     let c = colour(p);
-    let r = p.rect;
-    match p.element.place {
-        Place::Point(_) => {
+    // a text of undecided size: one em by the nominal width
+    let r = p.line(NOMINAL_EMS).unwrap_or(p.rect);
+    match r.w > 0.0 || r.h > 0.0 {
+        false => {
             let (cx, cy) = (r.x.round() as i64, r.y.round() as i64);
             for d in -6..=6 {
                 put(img, cx + d, cy, c);
                 put(img, cx, cy + d, c);
             }
         }
-        Place::Rect(_) => {
+        true => {
             let (x0, y0) = (r.x.round() as i64, r.y.round() as i64);
             let (x1, y1) = ((r.x + r.w).round() as i64, (r.y + r.h).round() as i64);
             for x in x0..=x1 {

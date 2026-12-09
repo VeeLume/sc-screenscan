@@ -1,0 +1,895 @@
+//! Pixels: a view over a captured frame, patches resampled out of it, the
+//! two feature maps HUD text is matched on, and normalised
+//! cross-correlation (NCC).
+//!
+//! **Frame type.** [`Frame`] borrows the capture's bytes (four per pixel,
+//! RGBA or BGRA, any row stride) instead of owning or converting them: a
+//! reader looks at a few hundred pixels of a 4K frame, so nothing is copied
+//! until a patch is cut. Everything after the patch is a [`Gray`] (row-major
+//! `f32`).
+//!
+//! **Patches.** The HUD is drawn in the world: an element sits at a
+//! slightly different place, size (about 0.88..1.12) and tilt (head
+//! tracking, up to about ±16°) in every frame. A [`Pose`] says where an
+//! element's own pixel grid lies on screen; [`Frame::patch`] resamples a
+//! rect of that grid upright and at the element's own scale, so templates
+//! are rendered once, at one size.
+//!
+//! **Features.** The game draws bright text with a dark shadow over
+//! whatever is behind the HUD. [`Features`] holds both, from the brightest
+//! colour channel: *ink* (a ramp high up, where only the near-saturated
+//! text is) and *shadow* (the grey closing minus the channel: thin dark
+//! lines). Over a planet or the sun everything saturates and the ink is
+//! gone; the shadow stays.
+//!
+//! **NCC.** [`Template`] and [`Scorer`] score a template directly at a
+//! range of positions (one dot product each, from summed-area tables). The
+//! FFT correlator of sc-nav (a template over a whole frame) is not ported:
+//! the locate layer says where to look, so nothing here searches a frame.
+
+use std::ops::Range;
+
+/// A grey image, row-major.
+#[derive(Clone, PartialEq)]
+pub struct Gray {
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<f32>,
+}
+
+impl std::fmt::Debug for Gray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Gray({}x{})", self.w, self.h)
+    }
+}
+
+impl Gray {
+    pub fn new(w: usize, h: usize) -> Self {
+        Self {
+            w,
+            h,
+            v: vec![0.0; w * h],
+        }
+    }
+
+    pub fn get(&self, x: usize, y: usize) -> f32 {
+        self.v[y * self.w + x]
+    }
+
+    pub fn map(&self, f: impl Fn(f32) -> f32) -> Self {
+        Self {
+            w: self.w,
+            h: self.h,
+            v: self.v.iter().map(|&x| f(x)).collect(),
+        }
+    }
+
+    /// (v − lo) / (hi − lo), clipped to 0..1.
+    pub fn ramp(&self, lo: f32, hi: f32) -> Self {
+        self.map(|x| ((x - lo) / (hi - lo)).clamp(0.0, 1.0))
+    }
+
+    /// Bilinear sample at pixel coordinates (a pixel's centre is its
+    /// index); 0 outside.
+    pub fn at(&self, x: f32, y: f32) -> f32 {
+        if self.w < 2 || self.h < 2 {
+            return 0.0;
+        }
+        // the last row and column sample exactly on the edge
+        let (xm, ym) = ((self.w - 1) as f32, (self.h - 1) as f32);
+        if !(x >= 0.0 && y >= 0.0 && x <= xm && y <= ym) {
+            return 0.0;
+        }
+        let (x0, y0) = ((x as usize).min(self.w - 2), (y as usize).min(self.h - 2));
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let i = y0 * self.w + x0;
+        self.v[i] * (1.0 - tx) * (1.0 - ty)
+            + self.v[i + 1] * tx * (1.0 - ty)
+            + self.v[i + self.w] * (1.0 - tx) * ty
+            + self.v[i + self.w + 1] * tx * ty
+    }
+
+    /// The rect (x, y, w, h), clipped to the image.
+    pub fn crop(&self, x: usize, y: usize, w: usize, h: usize) -> Self {
+        let (x, y) = (x.min(self.w), y.min(self.h));
+        let (w, h) = (w.min(self.w - x), h.min(self.h - y));
+        let mut v = Vec::with_capacity(w * h);
+        for r in y..y + h {
+            v.extend_from_slice(&self.v[r * self.w + x..r * self.w + x + w]);
+        }
+        Self { w, h, v }
+    }
+
+    /// Padded by `n` zero pixels on every side.
+    pub fn padded(&self, n: usize) -> Self {
+        let (w, h) = (self.w + 2 * n, self.h + 2 * n);
+        let mut v = vec![0.0; w * h];
+        for y in 0..self.h {
+            v[(y + n) * w + n..(y + n) * w + n + self.w]
+                .copy_from_slice(&self.v[y * self.w..(y + 1) * self.w]);
+        }
+        Self { w, h, v }
+    }
+
+    /// `take` (max or min) over a k x k square, edges clamped: a pass along
+    /// the rows, then one down the columns.
+    fn filter(&self, k: usize, take: impl Fn(f32, f32) -> f32 + Copy) -> Self {
+        let r = k / 2;
+        let (w, h) = (self.w, self.h);
+        if w == 0 || h == 0 {
+            return self.clone();
+        }
+        let mut tmp = self.v.clone();
+        for (src, dst) in self.v.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+            for (x, d) in dst.iter_mut().enumerate() {
+                for &v in &src[x.saturating_sub(r)..=(x + r).min(w - 1)] {
+                    *d = take(*d, v);
+                }
+            }
+        }
+        let mut out = tmp.clone();
+        for y in 0..h {
+            let row = &mut out[y * w..(y + 1) * w];
+            for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                for (m, &v) in row.iter_mut().zip(&tmp[yy * w..(yy + 1) * w]) {
+                    *m = take(*m, v);
+                }
+            }
+        }
+        Self { w, h, v: out }
+    }
+
+    /// Grey dilation (max) over a k x k square.
+    pub fn max_filter(&self, k: usize) -> Self {
+        self.filter(k, f32::max)
+    }
+
+    /// Grey erosion (min) over a k x k square.
+    pub fn min_filter(&self, k: usize) -> Self {
+        self.filter(k, f32::min)
+    }
+
+    /// Thin dark lines: (closing − v) / gain, clipped to 0..1 (closing = a
+    /// max then a min filter over k x k).
+    pub fn blackhat(&self, k: usize, gain: f32) -> Self {
+        let closed = self.max_filter(k).min_filter(k);
+        Self {
+            w: self.w,
+            h: self.h,
+            v: closed
+                .v
+                .iter()
+                .zip(&self.v)
+                .map(|(c, x)| ((c - x) / gain).clamp(0.0, 1.0))
+                .collect(),
+        }
+    }
+
+    /// Gaussian blur (separable, kernel ±3σ, edges clamped): the glow the
+    /// game's bloom puts around rendered text.
+    pub fn blur(&self, sigma: f32) -> Self {
+        if sigma <= 0.0 || self.w == 0 || self.h == 0 {
+            return self.clone();
+        }
+        let r = (3.0 * sigma).ceil() as isize;
+        let k: Vec<f32> = (-r..=r)
+            .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
+            .collect();
+        let sum: f32 = k.iter().sum();
+        let k: Vec<f32> = k.into_iter().map(|v| v / sum).collect();
+        let (w, h) = (self.w as isize, self.h as isize);
+        let pass = |src: &[f32], horizontal: bool| -> Vec<f32> {
+            let mut out = vec![0.0; src.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut acc = 0.0;
+                    for (j, kv) in k.iter().enumerate() {
+                        let d = j as isize - r;
+                        let (xx, yy) = if horizontal {
+                            ((x + d).clamp(0, w - 1), y)
+                        } else {
+                            (x, (y + d).clamp(0, h - 1))
+                        };
+                        acc += kv * src[(yy * w + xx) as usize];
+                    }
+                    out[(y * w + x) as usize] = acc;
+                }
+            }
+            out
+        };
+        Self {
+            w: self.w,
+            h: self.h,
+            v: pass(&pass(&self.v, true), false),
+        }
+    }
+}
+
+/// The byte order of a frame's pixels. The fourth byte (alpha) is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Rgba,
+    /// What Windows captures hand out.
+    Bgra,
+}
+
+/// Where an element's own pixel grid lies on screen: local (0, 0) is at
+/// screen (`x`, `y`), one local pixel is `scale` screen pixels, and the
+/// grid is turned by `angle` degrees clockwise as seen on screen (y down).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub angle: f32,
+}
+
+impl Pose {
+    /// Upright at (x, y), one local pixel per screen pixel.
+    pub fn at(x: f32, y: f32) -> Self {
+        Self {
+            x,
+            y,
+            scale: 1.0,
+            angle: 0.0,
+        }
+    }
+
+    /// The screen position of local (u, v).
+    pub fn to_screen(&self, u: f32, v: f32) -> (f32, f32) {
+        let (s, c) = self.angle.to_radians().sin_cos();
+        (
+            self.x + self.scale * (c * u - s * v),
+            self.y + self.scale * (s * u + c * v),
+        )
+    }
+
+    /// The same grid with its origin moved to local (u, v).
+    pub fn moved(&self, u: f32, v: f32) -> Self {
+        let (x, y) = self.to_screen(u, v);
+        Self { x, y, ..*self }
+    }
+}
+
+/// A captured frame, borrowed: four bytes per pixel.
+#[derive(Debug, Clone, Copy)]
+pub struct Frame<'a> {
+    bytes: &'a [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    order: Order,
+}
+
+impl<'a> Frame<'a> {
+    /// `stride`: bytes from one row's start to the next (captures pad
+    /// rows). `None` when the bytes don't hold `height` such rows.
+    pub fn new(
+        bytes: &'a [u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+        order: Order,
+    ) -> Option<Self> {
+        let fits = width > 0
+            && height > 0
+            && stride >= width * 4
+            && bytes.len() >= stride * (height - 1) + width * 4;
+        fits.then_some(Self {
+            bytes,
+            width,
+            height,
+            stride,
+            order,
+        })
+    }
+
+    /// Tightly packed RGBA.
+    pub fn rgba(bytes: &'a [u8], width: usize, height: usize) -> Option<Self> {
+        Self::new(bytes, width, height, width * 4, Order::Rgba)
+    }
+
+    /// Tightly packed BGRA.
+    pub fn bgra(bytes: &'a [u8], width: usize, height: usize) -> Option<Self> {
+        Self::new(bytes, width, height, width * 4, Order::Bgra)
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The pixel's red, green, blue.
+    pub fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = y * self.stride + x * 4;
+        let p = &self.bytes[i..i + 3];
+        match self.order {
+            Order::Rgba => [p[0], p[1], p[2]],
+            Order::Bgra => [p[2], p[1], p[0]],
+        }
+    }
+
+    /// The brightest of the pixel's three colour channels, 0..255: HUD text
+    /// is near-saturated in at least one whatever its colour.
+    fn value(&self, x: usize, y: usize) -> f32 {
+        let i = y * self.stride + x * 4;
+        let p = &self.bytes[i..i + 3];
+        p[0].max(p[1]).max(p[2]) as f32
+    }
+
+    /// The rect (x, y, w, h) of `pose`'s grid, one sample per local pixel
+    /// (bilinear): the brightest channel, 0..255, upright and at the
+    /// element's own scale. Outside the frame is 0. `w` and `h` round to
+    /// whole samples; the first sample is at local (x, y).
+    pub fn patch(&self, pose: &Pose, rect: [f32; 4]) -> Gray {
+        let [l, t, w, h] = rect;
+        let (w, h) = (w.round().max(0.0) as usize, h.round().max(0.0) as usize);
+        let (sin, cos) = pose.angle.to_radians().sin_cos();
+        let (ux, uy) = (pose.scale * cos, pose.scale * sin);
+        let (xm, ym) = ((self.width - 1) as f32, (self.height - 1) as f32);
+        let mut v = Vec::with_capacity(w * h);
+        for py in 0..h {
+            let lv = t + py as f32;
+            // local (l, lv) on screen; each step right adds (ux, uy)
+            let (mut sx, mut sy) = (pose.x + l * ux - lv * uy, pose.y + l * uy + lv * ux);
+            for _ in 0..w {
+                v.push(if sx >= 0.0 && sy >= 0.0 && sx <= xm && sy <= ym {
+                    let x0 = (sx as usize).min(self.width.saturating_sub(2));
+                    let y0 = (sy as usize).min(self.height.saturating_sub(2));
+                    let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
+                    let (tx, ty) = (sx - x0 as f32, sy - y0 as f32);
+                    self.value(x0, y0) * (1.0 - tx) * (1.0 - ty)
+                        + self.value(x1, y0) * tx * (1.0 - ty)
+                        + self.value(x0, y1) * (1.0 - tx) * ty
+                        + self.value(x1, y1) * tx * ty
+                } else {
+                    0.0
+                });
+                sx += ux;
+                sy += uy;
+            }
+        }
+        Gray { w, h, v }
+    }
+}
+
+/// How the feature maps are cut from the brightest channel (0..255).
+/// [`Default`] is what the mining HUD at 2560x1440 was read with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkParams {
+    /// The ink ramp: 0 at `lo`, 1 at `hi`. High up, so the glow stays out
+    /// of the glyphs' holes.
+    pub lo: f32,
+    pub hi: f32,
+    /// When not 0: the ink is taken against the local background, an
+    /// opening over this many px (wider than a glyph, narrower than a bar
+    /// text is drawn on), and `lo`/`hi` are fractions of the way from the
+    /// background to saturation.
+    pub open: usize,
+    /// The closing's square, px: wider than a shadow line, narrower than
+    /// the dark things behind the HUD.
+    pub close: usize,
+    /// Brightness drop that counts as full shadow.
+    pub gain: f32,
+}
+
+impl Default for InkParams {
+    fn default() -> Self {
+        Self {
+            lo: 238.0,
+            hi: 252.0,
+            open: 0,
+            close: 5,
+            gain: 60.0,
+        }
+    }
+}
+
+/// The two maps text is matched on, both 0..1.
+#[derive(Debug, Clone)]
+pub struct Features {
+    /// Bright text.
+    pub ink: Gray,
+    /// The text's dark shadow and the holes of its glyphs.
+    pub shadow: Gray,
+}
+
+impl Features {
+    /// From a patch of the brightest channel ([`Frame::patch`]).
+    pub fn of(value: &Gray, p: &InkParams) -> Self {
+        let ink = if p.open == 0 {
+            value.ramp(p.lo, p.hi)
+        } else {
+            let bg = value.min_filter(p.open).max_filter(p.open);
+            let mut ink = value.clone();
+            for (v, b) in ink.v.iter_mut().zip(&bg.v) {
+                // little room above a near-saturated background: no ink
+                let rel = (*v - b) / (255.0 - b).max(48.0);
+                *v = ((rel - p.lo) / (p.hi - p.lo)).clamp(0.0, 1.0);
+            }
+            ink
+        };
+        Self {
+            ink,
+            shadow: value.blackhat(p.close, p.gain),
+        }
+    }
+}
+
+// ── NCC ─────────────────────────────────────────────────────────────────────
+
+/// Windows flatter than this (Σ(v − mean)²) have no shape to match.
+const FLAT: f64 = 1e-6;
+
+/// `t` minus its mean, scaled to unit norm; `None` for a flat image.
+pub(crate) fn unit(t: &Gray) -> Option<Vec<f32>> {
+    let n = t.v.len() as f64;
+    if n == 0.0 {
+        return None;
+    }
+    let mean = t.v.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let var: f64 = t.v.iter().map(|&v| (v as f64 - mean).powi(2)).sum();
+    if var <= FLAT {
+        return None;
+    }
+    let k = var.sqrt();
+    Some(
+        t.v.iter()
+            .map(|&v| ((v as f64 - mean) / k) as f32)
+            .collect(),
+    )
+}
+
+/// Summed-area tables of an image and of its square, for window variances.
+pub(crate) struct Stats {
+    w1: usize,
+    s: Vec<f64>,
+    ss: Vec<f64>,
+}
+
+impl Stats {
+    pub(crate) fn new(img: &Gray) -> Self {
+        let w1 = img.w + 1;
+        let mut s = vec![0.0; w1 * (img.h + 1)];
+        let mut ss = vec![0.0; w1 * (img.h + 1)];
+        for y in 0..img.h {
+            let (mut r, mut rr) = (0.0, 0.0);
+            for x in 0..img.w {
+                let v = img.v[y * img.w + x] as f64;
+                r += v;
+                rr += v * v;
+                s[(y + 1) * w1 + x + 1] = s[y * w1 + x + 1] + r;
+                ss[(y + 1) * w1 + x + 1] = ss[y * w1 + x + 1] + rr;
+            }
+        }
+        Self { w1, s, ss }
+    }
+
+    /// Σ(v − mean)² over the window, which must lie in the image.
+    pub(crate) fn var(&self, x: usize, y: usize, w: usize, h: usize) -> f64 {
+        let (a, b) = (y * self.w1 + x, (y + h) * self.w1 + x);
+        let box_ = |t: &[f64]| t[b + w] - t[b] - t[a + w] + t[a];
+        let (s, ss) = (box_(&self.s), box_(&self.ss));
+        ss - s * s / (w * h) as f64
+    }
+}
+
+/// Σ u·window for the unit template `u` (`w` x `h`) with its top-left at
+/// (x0 + i, y) for every i of `out`: accumulated across x so the loop
+/// vectorises. The template must fit at each.
+pub(crate) fn row_dots(
+    img: &Gray,
+    u: &[f32],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y: usize,
+    out: &mut [f32],
+) {
+    let nx = out.len();
+    out.fill(0.0);
+    for ty in 0..h {
+        let row = &img.v[(y + ty) * img.w + x0..(y + ty + 1) * img.w];
+        for tx in 0..w {
+            let c = u[ty * w + tx];
+            if c == 0.0 {
+                continue;
+            }
+            for (o, a) in out.iter_mut().zip(&row[tx..tx + nx]) {
+                *o += c * a;
+            }
+        }
+    }
+}
+
+/// A template prepared for NCC: centred and scaled to unit norm once.
+#[derive(Debug, Clone)]
+pub struct Template {
+    w: usize,
+    h: usize,
+    unit: Vec<f32>,
+    spread: f64,
+}
+
+impl Template {
+    /// `None` when `t` is empty or flat (no shape to match).
+    pub fn new(t: &Gray) -> Option<Self> {
+        if t.w == 0 || t.h == 0 || t.v.len() != t.w * t.h {
+            return None;
+        }
+        let unit = unit(t)?;
+        let n = t.v.len() as f64;
+        let mean = t.v.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let spread = t.v.iter().map(|&v| (v as f64 - mean).powi(2)).sum();
+        Some(Self {
+            w: t.w,
+            h: t.h,
+            unit,
+            spread,
+        })
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    /// Σ(t − mean)²: for a window floor relative to the template's own
+    /// contrast (`0.02 * t.spread()`, say).
+    pub fn spread(&self) -> f64 {
+        self.spread
+    }
+}
+
+/// A template's best place in an image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Match {
+    /// NCC, −1..1.
+    pub score: f32,
+    /// The template's top-left.
+    pub x: usize,
+    pub y: usize,
+}
+
+/// An image prepared for NCC: borrowed, plus its summed-area tables. Build
+/// one per image and score every template in it.
+pub struct Scorer<'a> {
+    img: &'a Gray,
+    stats: Stats,
+}
+
+impl<'a> Scorer<'a> {
+    pub fn new(img: &'a Gray) -> Self {
+        Self {
+            img,
+            stats: Stats::new(img),
+        }
+    }
+
+    pub fn image(&self) -> &Gray {
+        self.img
+    }
+
+    pub(crate) fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// The NCC of `t` with its top-left at (x, y); `None` where it doesn't
+    /// fit whole. A flat window scores 0.
+    pub fn at(&self, t: &Template, x: i64, y: i64) -> Option<f32> {
+        self.best(t, x..x + 1, y..y + 1, 0.0)
+            .filter(|m| (m.x as i64, m.y as i64) == (x, y))
+            .map(|m| m.score)
+    }
+
+    /// The best NCC of `t` with its top-left at x in `xs` and y in `ys`,
+    /// over the positions where it fits whole (the first in row order on
+    /// ties). A window whose Σ(v − mean)² is at most `floor` scores 0.
+    /// `None` when no position fits.
+    pub fn best(&self, t: &Template, xs: Range<i64>, ys: Range<i64>, floor: f64) -> Option<Match> {
+        let mut best: Option<Match> = None;
+        self.scan(t, xs, ys, floor, |score, x, y| {
+            if best.is_none_or(|b| score > b.score) {
+                best = Some(Match { score, x, y });
+            }
+        });
+        best
+    }
+
+    /// The NCC of `t` at every position where it fits whole: a
+    /// (w − tw + 1) x (h − th + 1) map.
+    pub fn map(&self, t: &Template, floor: f64) -> Gray {
+        let (w, h) = (
+            (self.img.w + 1).saturating_sub(t.w),
+            (self.img.h + 1).saturating_sub(t.h),
+        );
+        let mut out = Gray::new(w, h);
+        self.scan(t, 0..w as i64, 0..h as i64, floor, |v, x, y| {
+            out.v[y * w + x] = v;
+        });
+        out
+    }
+
+    fn scan(
+        &self,
+        t: &Template,
+        xs: Range<i64>,
+        ys: Range<i64>,
+        floor: f64,
+        mut each: impl FnMut(f32, usize, usize),
+    ) {
+        let img = self.img;
+        if t.w > img.w || t.h > img.h {
+            return;
+        }
+        let clip = |r: Range<i64>, max: usize| {
+            let lo = r.start.max(0) as usize;
+            let hi = r.end.min(max as i64 + 1).max(0) as usize;
+            lo..hi.max(lo)
+        };
+        let (xs, ys) = (clip(xs, img.w - t.w), clip(ys, img.h - t.h));
+        if xs.is_empty() || ys.is_empty() {
+            return;
+        }
+        let floor = floor.max(FLAT);
+        let mut dots = vec![0.0f32; xs.len()];
+        for y in ys {
+            row_dots(img, &t.unit, t.w, t.h, xs.start, y, &mut dots);
+            for (i, &d) in dots.iter().enumerate() {
+                let x = xs.start + i;
+                let var = self.stats.var(x, y, t.w, t.h);
+                let v = if var > floor {
+                    (d / var.sqrt() as f32).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                each(v, x, y);
+            }
+        }
+    }
+}
+
+/// NCC of `t` with its top-left at (x, y) in `img`, computed plainly; 0
+/// outside or for a flat window. For one score; many go through a
+/// [`Scorer`].
+pub fn ncc_at(img: &Gray, x: i64, y: i64, t: &Gray) -> f32 {
+    if x < 0 || y < 0 || x as usize + t.w > img.w || y as usize + t.h > img.h {
+        return 0.0;
+    }
+    let n = (t.w * t.h) as f32;
+    let (mut si, mut sii, mut st, mut stt, mut sit) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+    for ty in 0..t.h {
+        let row = (y as usize + ty) * img.w + x as usize;
+        for tx in 0..t.w {
+            let a = img.v[row + tx];
+            let b = t.v[ty * t.w + tx];
+            si += a;
+            sii += a * a;
+            st += b;
+            stt += b * b;
+            sit += a * b;
+        }
+    }
+    let vi = sii - si * si / n;
+    let vt = stt - st * st / n;
+    if vi <= 1e-6 || vt <= 1e-6 {
+        return 0.0;
+    }
+    (sit - si * st / n) / (vi * vt).sqrt()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn noise(w: usize, h: usize, seed: u32) -> Gray {
+        let mut g = Gray::new(w, h);
+        let mut s = seed;
+        for v in g.v.iter_mut() {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *v = (s >> 16) as f32 / 65_536.0;
+        }
+        g
+    }
+
+    /// An RGBA frame whose green is `f(x, y)` and whose other channels are
+    /// darker.
+    fn frame_of(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let mut b = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let g = f(x, y);
+                b.extend([g / 2, g, g / 3, 255]);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn a_frame_reads_either_byte_order_and_padded_rows() {
+        // 2x2, stride 12: four bytes of padding per row
+        let rows = [[10, 20, 30, 255, 40, 50, 60, 255], [1, 2, 3, 0, 7, 8, 9, 0]];
+        let mut bytes = Vec::new();
+        for r in rows {
+            bytes.extend(r);
+            bytes.extend([99; 4]);
+        }
+        let rgba = Frame::new(&bytes, 2, 2, 12, Order::Rgba).unwrap();
+        let bgra = Frame::new(&bytes, 2, 2, 12, Order::Bgra).unwrap();
+        assert_eq!(rgba.rgb(1, 0), [40, 50, 60]);
+        assert_eq!(bgra.rgb(1, 0), [60, 50, 40]);
+        assert_eq!(rgba.rgb(0, 1), [1, 2, 3]);
+        // the brightest channel is the same in either order
+        let whole = [0.0, 0.0, 2.0, 2.0];
+        assert_eq!(rgba.patch(&Pose::at(0.0, 0.0), whole).v, [30.0, 60.0, 3.0, 9.0]);
+        assert_eq!(bgra.patch(&Pose::at(0.0, 0.0), whole).v, [30.0, 60.0, 3.0, 9.0]);
+        // too few bytes for the rows
+        assert!(Frame::new(&bytes[..15], 2, 2, 12, Order::Rgba).is_none());
+        assert!(Frame::rgba(&bytes, 2, 4).is_none());
+    }
+
+    #[test]
+    fn an_upright_patch_copies_and_outside_is_black() {
+        let bytes = frame_of(10, 8, |x, y| (y * 10 + x) as u8);
+        let f = Frame::rgba(&bytes, 10, 8).unwrap();
+        let p = f.patch(&Pose::at(2.0, 1.0), [1.0, 2.0, 3.0, 2.0]);
+        assert_eq!((p.w, p.h), (3, 2));
+        assert_eq!(p.v, [33.0, 34.0, 35.0, 43.0, 44.0, 45.0]);
+        // the last row and column are sampled, past them is 0
+        let edge = f.patch(&Pose::at(8.0, 6.0), [0.0, 0.0, 3.0, 3.0]);
+        assert_eq!(edge.v, [68.0, 69.0, 0.0, 78.0, 79.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_patch_follows_scale_and_tilt() {
+        // a smooth ramp: bilinear sampling is exact on it
+        let ramp = |x: f32, y: f32| 20.0 + 2.0 * x + 3.0 * y;
+        let bytes = frame_of(60, 50, |x, y| ramp(x as f32, y as f32) as u8);
+        let f = Frame::rgba(&bytes, 60, 50).unwrap();
+        for (scale, angle) in [(1.0, 0.0), (0.88, 0.0), (1.12, 16.0), (1.0, -16.0)] {
+            let pose = Pose {
+                x: 25.0,
+                y: 20.0,
+                scale,
+                angle,
+            };
+            let p = f.patch(&pose, [-4.0, -3.0, 9.0, 7.0]);
+            for (u, v) in [(0, 0), (8, 0), (0, 6), (4, 3)] {
+                let (sx, sy) = pose.to_screen(u as f32 - 4.0, v as f32 - 3.0);
+                assert!(
+                    (p.get(u, v) - ramp(sx, sy)).abs() < 1e-2,
+                    "{scale} {angle} ({u},{v})"
+                );
+            }
+        }
+        // a quarter turn clockwise: local +u runs down the screen
+        let (x, y) = Pose {
+            x: 5.0,
+            y: 5.0,
+            scale: 2.0,
+            angle: 90.0,
+        }
+        .to_screen(1.0, 0.0);
+        assert!((x - 5.0).abs() < 1e-5 && (y - 7.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_tilted_patch_reads_a_tilted_mark_upright() {
+        // a bright bar through (30, 30), tilted 12° clockwise on screen
+        let (s, c) = 12f32.to_radians().sin_cos();
+        let bytes = frame_of(60, 60, |x, y| {
+            let (dx, dy) = (x as f32 - 30.0, y as f32 - 30.0);
+            // along and across the bar
+            let (a, n) = (c * dx + s * dy, -s * dx + c * dy);
+            if a.abs() <= 12.0 && n.abs() <= 1.5 { 255 } else { 0 }
+        });
+        let f = Frame::rgba(&bytes, 60, 60).unwrap();
+        let pose = Pose {
+            x: 30.0,
+            y: 30.0,
+            scale: 1.0,
+            angle: 12.0,
+        };
+        let p = f.patch(&pose, [-14.0, -5.0, 29.0, 11.0]);
+        // upright: the middle row is lit along the bar, rows away are dark
+        let lit = |y: usize| (4..25).filter(|&x| p.get(x, y) > 128.0).count();
+        assert_eq!(lit(5), 21);
+        assert_eq!(lit(1), 0);
+        assert_eq!(lit(9), 0);
+    }
+
+    #[test]
+    fn ink_keeps_bright_text_and_shadow_keeps_its_dark_edge() {
+        // a bright stroke with a dark line beside it, on mid grey; then the
+        // same on a washed-out background
+        let scene = |bg: f32| {
+            let mut g = Gray::new(20, 9).map(|_| bg);
+            for y in 2..7 {
+                for x in 8..11 {
+                    g.v[y * 20 + x] = 255.0;
+                }
+                g.v[y * 20 + 11] = 40.0;
+            }
+            g
+        };
+        let p = InkParams::default();
+        let normal = Features::of(&scene(120.0), &p);
+        assert_eq!(normal.ink.get(9, 4), 1.0);
+        assert_eq!(normal.ink.get(3, 4), 0.0);
+        assert_eq!(normal.shadow.get(11, 4), 1.0);
+        assert_eq!(normal.shadow.get(3, 4), 0.0);
+        // washed out: the ink is everywhere, the shadow still marks the edge
+        let washed = Features::of(&scene(255.0), &p);
+        assert_eq!(washed.ink.get(3, 4), 1.0);
+        assert_eq!(washed.shadow.get(11, 4), 1.0);
+        assert_eq!(washed.shadow.get(9, 4), 0.0);
+    }
+
+    /// The filter, pixel by pixel with clamped indices.
+    fn filter_ref(g: &Gray, k: usize, take: fn(f32, f32) -> f32) -> Vec<f32> {
+        let r = k as isize / 2;
+        let (w, h) = (g.w as isize, g.h as isize);
+        let at = |v: &[f32], x: isize, y: isize| v[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+        let mut tmp = vec![0.0; g.v.len()];
+        let mut out = vec![0.0; g.v.len()];
+        for y in 0..h {
+            for x in 0..w {
+                tmp[(y * w + x) as usize] = (-r..=r).fold(at(&g.v, x, y), |m, d| take(m, at(&g.v, x + d, y)));
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                out[(y * w + x) as usize] = (-r..=r).fold(at(&tmp, x, y), |m, d| take(m, at(&tmp, x, y + d)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn filters_match_the_pixel_by_pixel_ones() {
+        for (w, h) in [(1, 1), (3, 2), (4, 9), (37, 23)] {
+            let g = noise(w, h, 7);
+            for k in [1, 3, 5, 7] {
+                assert_eq!(g.max_filter(k).v, filter_ref(&g, k, f32::max), "{w}x{h} k{k}");
+                assert_eq!(g.min_filter(k).v, filter_ref(&g, k, f32::min), "{w}x{h} k{k}");
+            }
+        }
+    }
+
+    #[test]
+    fn scores_are_ncc_and_find_a_planted_patch() {
+        let img = noise(80, 40, 1);
+        let patch = img.crop(41, 17, 13, 9);
+        let t = Template::new(&patch).unwrap();
+        let s = Scorer::new(&img);
+        let m = s.best(&t, 30..60, 10..30, 0.0).unwrap();
+        assert_eq!((m.x, m.y), (41, 17));
+        assert!((m.score - 1.0).abs() < 1e-4, "{}", m.score);
+        let map = s.map(&t, 0.0);
+        assert_eq!((map.w, map.h), (68, 32));
+        for (y, x) in [(0, 0), (5, 33), (31, 67)] {
+            let slow = ncc_at(&img, x as i64, y as i64, &patch);
+            assert!((map.get(x, y) - slow).abs() < 1e-4, "{x},{y}");
+            assert!((s.at(&t, x as i64, y as i64).unwrap() - slow).abs() < 1e-4);
+        }
+        assert_eq!(s.at(&t, 70, 0), None);
+        assert_eq!(s.at(&t, -1, 0), None);
+    }
+
+    #[test]
+    fn ranges_are_clipped_and_flat_windows_score_zero() {
+        let img = noise(30, 20, 2);
+        let t = Template::new(&noise(8, 6, 3)).unwrap();
+        let s = Scorer::new(&img);
+        let m = s.best(&t, -50..50, -50..50, 0.0).unwrap();
+        assert!(m.x <= 22 && m.y <= 14);
+        assert!(s.best(&t, 40..50, 0..5, 0.0).is_none());
+        assert!(Template::new(&Gray::new(4, 4)).is_none());
+        let flat = Gray::new(30, 20);
+        assert_eq!(Scorer::new(&flat).best(&t, 0..30, 0..20, 0.0).unwrap().score, 0.0);
+        // a floor above every window's spread: all 0
+        assert!(s.map(&t, 1e9).v.iter().all(|&v| v == 0.0));
+    }
+}

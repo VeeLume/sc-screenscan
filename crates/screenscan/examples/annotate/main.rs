@@ -8,7 +8,9 @@
 //!
 //! Boxes: white for fixed texts (what a reader finds its way by), yellow
 //! for texts the game fills in (what it reads), a colour per component for
-//! the rest (`--all`). Each label is the widget's name in its canvas.
+//! the rest (`--all`). Each label is the widget's name in its canvas and,
+//! for a text, its font size on screen; a list's later rows carry their
+//! number. A text whose width its content decides is drawn 6 em wide.
 //!
 //! `live` shows the annotated game in a window (put it on another screen):
 //! `S` saves the frame as a PNG, `Esc` quits. The first cook of a build

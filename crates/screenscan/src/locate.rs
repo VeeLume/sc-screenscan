@@ -13,10 +13,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use sc_holotable::asset::{AssetConfig, AssetData, AssetSource, Datacore, Guid, RecordCollection};
+use sc_holotable::asset::{
+    AssetConfig, AssetData, AssetSource, Datacore, FontConfig, Guid, RecordCollection,
+};
 use sc_holotable::install::discover_primary;
 use sc_holotable::items::Items;
-use sc_holotable::ui::{Camera, Canvases, Placement, Rect, Surface, TextSource};
+use sc_holotable::manufacturers::Manufacturers;
+use sc_holotable::ui::{
+    Camera, Canvases, FontStyles, Placement, Rect, Surface, TextFields, TextSource, WidgetKind,
+};
 use sc_holotable::vehicles::{
     Displays, GeometryPaths, HullGeometry, Pilot, PortContainers, Vehicles,
 };
@@ -24,12 +29,17 @@ use sc_holotable::visuals::Visuals;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::spec::{self, Bound, ElementId, Repeat, TextStyle};
 
 /// Bumped when a cooked [`Hud`] gains something or its values change.
-const COOK: u32 = 4;
+const COOK: u32 = 5;
+
+/// The side of the card-pixel square [`Hud::locate`] measures the local
+/// screen scale with.
+const PROBE: f32 = 32.0;
 
 /// The kind's name alone (`Shape`, not `Shape { svg: ... }`).
-fn kind_name(kind: &sc_holotable::ui::WidgetKind) -> String {
+fn kind_name(kind: &WidgetKind) -> String {
     let full = format!("{kind:?}");
     full.split([' ', '(', '{'])
         .next()
@@ -44,6 +54,9 @@ pub struct Hud {
     pub ship: String,
     /// The build it was cooked from (`LIVE-4.10.3...`).
     pub build: String,
+    /// The in-archive path of the font movie the elements' faces
+    /// ([`TextStyle::font`]) are stored in.
+    pub font_movie: String,
     pub cards: Vec<Card>,
     /// The ship's seats: the view looks along the seat the player sits in.
     pub seats: Vec<Seat>,
@@ -141,8 +154,30 @@ pub struct Element {
     pub active: bool,
     /// The localisation key of a fixed text (`@hud_Mining_LaserRange`).
     pub key: Option<String>,
-    /// Where it is, in card pixels.
+    /// What a text set at runtime is made of; an element has this or a
+    /// [`Element::key`], never both.
+    pub bound: Option<Bound>,
+    /// How its text is drawn, for a text element.
+    pub text: Option<TextStyle>,
+    /// Where it is, in card pixels (the first row's place under a
+    /// [`Element::repeat`]).
     pub place: Place,
+    /// Card pixels per pixel of the element's own content: every `scale`
+    /// on the way down to it, negative where one flips. The place and the
+    /// text style have it applied already.
+    pub scale: [f32; 2],
+    /// How a list repeats it, for a part of a list's row.
+    pub repeat: Option<Repeat>,
+}
+
+impl Element {
+    /// Its identity across builds.
+    pub fn id(&self) -> ElementId<'_> {
+        ElementId {
+            canvas: &self.canvas,
+            path: &self.path,
+        }
+    }
 }
 
 /// An element's place in card pixels.
@@ -150,9 +185,31 @@ pub struct Element {
 pub enum Place {
     /// The data solves its rect: `[x, y, w, h]`.
     Rect([f32; 4]),
-    /// Its size depends on its content (auto-sized text): only the point it
-    /// hangs from is known.
-    Point([f32; 2]),
+    /// Its size depends on its content (auto-sized text): it hangs from a
+    /// point.
+    Anchored {
+        point: [f32; 2],
+        /// Which point of the element sits there, in fractions of its size:
+        /// `[0, 0.5]` is the left edge's middle, so the text grows
+        /// rightwards from the point.
+        pivot: [f32; 2],
+        /// The size on each axis, where the data fixes it.
+        size: [Option<f32>; 2],
+    },
+}
+
+impl Place {
+    /// The rect as far as the data decides it: an anchored element's
+    /// undecided axis has no extent and starts at the point.
+    pub fn rect(&self) -> [f32; 4] {
+        match *self {
+            Self::Rect(r) => r,
+            Self::Anchored { point, pivot, size } => {
+                let (w, h) = (size[0].unwrap_or(0.0), size[1].unwrap_or(0.0));
+                [point[0] - pivot[0] * w, point[1] - pivot[1] * h, w, h]
+            }
+        }
+    }
 }
 
 /// The player's view of the ship: the eye in the ship's frame, looking
@@ -185,8 +242,81 @@ pub enum EyeFrom {
 pub struct OnScreen<'a> {
     pub card: &'a Card,
     pub element: &'a Element,
-    /// A [`Place::Point`] lands as a rect of no size.
+    /// Which row of its list this is; `0` without a [`Element::repeat`].
+    pub row: u32,
+    /// [`Place::rect`] on screen: an anchored element has no extent on the
+    /// axes the data leaves to its content.
     pub rect: ScreenRect,
+    /// Screen pixels per card pixel here: a text's size on screen is its
+    /// [`TextStyle::px`] times `scale[1]`.
+    pub scale: [f32; 2],
+}
+
+impl OnScreen<'_> {
+    /// Where a text of `ems` em would be drawn: [`OnScreen::rect`] with the
+    /// axes the data leaves to the content filled in about the pivot, one
+    /// em high and `ems` em wide. `None` without a font size.
+    pub fn line(&self, ems: f32) -> Option<ScreenRect> {
+        let px = self.element.text.as_ref()?.px?;
+        let Place::Anchored { pivot, size, .. } = self.element.place else {
+            return Some(self.rect);
+        };
+        let mut r = self.rect;
+        if size[0].is_none() {
+            r.w = ems * px * self.scale[0];
+            r.x -= pivot[0] * r.w;
+        }
+        if size[1].is_none() {
+            r.h = px * self.scale[1];
+            r.y -= pivot[1] * r.h;
+        }
+        Some(r)
+    }
+}
+
+/// What [`Hud::locate`] placed: every [`OnScreen`], with lookups.
+#[derive(Debug, Clone)]
+pub struct Located<'a>(Vec<OnScreen<'a>>);
+
+impl<'a> Located<'a> {
+    /// The element with this id (a [`spec::Mining`] or an [`ElementId`]);
+    /// the first row of a repeated one.
+    pub fn find<'i>(&self, id: impl Into<ElementId<'i>>) -> Option<&OnScreen<'a>> {
+        self.rows(id).next()
+    }
+
+    /// Every row of the element with this id, first to last.
+    pub fn rows<'s, 'i>(
+        &'s self,
+        id: impl Into<ElementId<'i>>,
+    ) -> impl Iterator<Item = &'s OnScreen<'a>> {
+        let id = id.into();
+        self.0.iter().filter(move |p| p.element.id() == id)
+    }
+
+    /// The elements whose fixed text is `key` (`@hud_mining_scanning_depositmass`).
+    pub fn by_key<'s>(&'s self, key: &'s str) -> impl Iterator<Item = &'s OnScreen<'a>> {
+        self.0
+            .iter()
+            .filter(move |p| p.element.key.as_deref() == Some(key))
+    }
+}
+
+impl<'a> std::ops::Deref for Located<'a> {
+    type Target = [OnScreen<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for Located<'a> {
+    type Item = OnScreen<'a>;
+    type IntoIter = std::vec::IntoIter<OnScreen<'a>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
 }
 
 /// Screen pixels, top-left origin.
@@ -217,11 +347,29 @@ impl Hud {
         }
     }
 
-    /// Every element of every card on screen for `view`; elements behind
-    /// the eye are left out. Empty when [`Hud::eye`] has none.
-    pub fn locate(&self, view: &View) -> Vec<OnScreen<'_>> {
+    /// The element with this id (a [`spec::Mining`] or an [`ElementId`]),
+    /// on the first card that has it.
+    pub fn element<'i>(&self, id: impl Into<ElementId<'i>>) -> Option<&Element> {
+        let id = id.into();
+        self.elements().find(|e| e.id() == id)
+    }
+
+    /// The elements whose fixed text is `key`.
+    pub fn by_key<'s>(&'s self, key: &'s str) -> impl Iterator<Item = &'s Element> {
+        self.elements()
+            .filter(move |e| e.key.as_deref() == Some(key))
+    }
+
+    fn elements(&self) -> impl Iterator<Item = &Element> {
+        self.cards.iter().flat_map(|c| &c.elements)
+    }
+
+    /// Every element of every card on screen for `view`, a repeated one
+    /// once per row ([`Repeat::rows`]); elements behind the eye are left
+    /// out. Empty when [`Hud::eye`] has none.
+    pub fn locate(&self, view: &View) -> Located<'_> {
         let (Some(seat), Some(eye)) = (self.seat(view.seat.as_deref()), self.eye(view)) else {
-            return Vec::new();
+            return Located(Vec::new());
         };
         let camera = Camera::along(&seat.frame, eye, view.vertical_fov, view.viewport);
         let mut out = Vec::new();
@@ -232,25 +380,36 @@ impl Hud {
                 y_axis: card.y_axis,
             };
             for element in &card.elements {
-                let rect = match element.place {
-                    Place::Rect([x, y, w, h]) => Rect::new(x, y, w, h),
-                    Place::Point([x, y]) => Rect::new(x, y, 0.0, 0.0),
-                };
-                if let Some(r) = surface.project(rect, &camera) {
+                let [x, y, w, h] = element.place.rect();
+                for row in 0..element.repeat.map_or(1, |r| r.rows) {
+                    let [dx, dy] = element.repeat.map_or([0.0; 2], |r| r.offset(row));
+                    let (x, y) = (x + dx, y + dy);
+                    // The local scale, from a square around the middle: a
+                    // card seen at an angle has no single one.
+                    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+                    let probe = Rect::new(cx - PROBE / 2.0, cy - PROBE / 2.0, PROBE, PROBE);
+                    let (Some(r), Some(p)) = (
+                        surface.project(Rect::new(x, y, w, h), &camera),
+                        surface.project(probe, &camera),
+                    ) else {
+                        continue;
+                    };
                     out.push(OnScreen {
                         card,
                         element,
+                        row,
                         rect: ScreenRect {
                             x: r.x,
                             y: r.y,
                             w: r.w,
                             h: r.h,
                         },
+                        scale: [p.w / PROBE, p.h / PROBE],
                     });
                 }
             }
         }
-        out
+        Located(out)
     }
 
     /// The HUD of the ship whose record name is `ship` (`DRAK_Golem`), from
@@ -293,11 +452,21 @@ impl Hud {
         let paths = GeometryPaths::build(&datacore);
         let canvases = Canvases::build(datacore.records());
         let displays = Displays::build(&datacore);
+        let fonts = FontStyles::build(datacore.records());
+        let fields = TextFields::build(datacore.records());
+        let faces = assets
+            .read(FontConfig::PATH)
+            .and_then(|b| FontConfig::parse(&b))
+            .map_err(|e| game("reading the font map", &e))?;
 
         let (_, vehicle) = vehicles
             .iter()
             .find(|(g, _)| name(g) == ship)
             .ok_or_else(|| Error::NoHud(format!("no vehicle {ship} in {build}")))?;
+        // A ship's text fields are styled under its maker's brand.
+        let brand = vehicle
+            .manufacturer
+            .and_then(|m| Manufacturers::build(datacore.records()).get(&m)?.ui_style);
         let hull = HullGeometry::read(
             &assets,
             vehicle,
@@ -329,11 +498,39 @@ impl Hud {
                             continue;
                         };
                         for w in &canvas.widgets {
-                            let place = match &layout[w.id.index()].placement {
+                            let l = &layout[w.id.index()];
+                            let place = match &l.placement {
                                 Placement::Solved(r) => Place::Rect([r.x, r.y, r.w, r.h]),
-                                Placement::Anchored { point, .. } => Place::Point(*point),
+                                Placement::Anchored { point, pivot, size } => Place::Anchored {
+                                    point: *point,
+                                    pivot: *pivot,
+                                    size: *size,
+                                },
                                 Placement::Runtime => continue,
                             };
+                            let text = w.text.as_ref().map(|style| {
+                                // A text field's font and size come from its
+                                // preset, under the ship's brand.
+                                let style = match w.kind {
+                                    WidgetKind::TextField => fields.resolve(style, brand.as_ref()),
+                                    _ => style.clone(),
+                                };
+                                spec::text_style(&style, l.scale, &fonts, &faces)
+                            });
+                            let repeat = l.repeat.map(|r| {
+                                let list = layout[r.list.index()].placement.rect();
+                                Repeat {
+                                    step: r.step,
+                                    per_line: r.per_line,
+                                    line_step: r.line_step,
+                                    rows: Repeat::rows_in(
+                                        r.step,
+                                        r.per_line,
+                                        r.line_step,
+                                        list.map(|b| [b.w, b.h]),
+                                    ),
+                                }
+                            });
                             elements.push(Element {
                                 canvas: name(&inner.canvas),
                                 path: w.path.clone(),
@@ -343,7 +540,14 @@ impl Hud {
                                     Some(TextSource::Static(k)) => Some(k.as_str().to_string()),
                                     _ => None,
                                 },
+                                bound: match &w.content {
+                                    Some(TextSource::Bound(e)) => Some(spec::bound(e)),
+                                    _ => None,
+                                },
+                                text,
                                 place,
+                                scale: l.scale,
+                                repeat,
                             });
                         }
                     }
@@ -393,6 +597,7 @@ impl Hud {
         let hud = Hud {
             ship: ship.to_string(),
             build,
+            font_movie: FontConfig::MOVIE_PATH.to_string(),
             cards,
             seats,
         };
@@ -402,5 +607,163 @@ impl Hud {
         };
         write().map_err(|e| game(&format!("writing {}", file.display()), &e))?;
         Ok(hud)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::Mining;
+
+    fn element(path: &str, place: Place, repeat: Option<Repeat>) -> Element {
+        Element {
+            canvas: "Panel".into(),
+            path: path.into(),
+            kind: "Text".into(),
+            active: true,
+            key: (path == "Label").then(|| "@label".to_string()),
+            bound: None,
+            text: Some(TextStyle {
+                font: None,
+                px: Some(20.0),
+                case: spec::Case::None,
+                h_align: spec::HAlign::Left,
+                v_align: spec::VAlign::Top,
+                letter_spacing: 0.0,
+                kerning: false,
+                auto_size: [true, false],
+            }),
+            place,
+            scale: [1.0, 1.0],
+            repeat,
+        }
+    }
+
+    /// A 1000×1000 px card, one metre wide, a metre ahead of an eye at the
+    /// origin looking along +y: at a 90° FOV on a 1000 px screen a card
+    /// pixel is half a screen pixel.
+    fn hud() -> Hud {
+        let rows = Repeat {
+            step: [100.0, 0.0],
+            per_line: Some(1),
+            line_step: [0.0, 40.0],
+            rows: 3,
+        };
+        let anchored = Place::Anchored {
+            point: [600.0, 400.0],
+            pivot: [1.0, 0.0],
+            size: [None, Some(30.0)],
+        };
+        Hud {
+            ship: "Test".into(),
+            build: "TEST".into(),
+            font_movie: String::new(),
+            cards: vec![Card {
+                canvas: "Dashboard".into(),
+                root: "Root".into(),
+                origin: [-0.5, 1.0, 0.5],
+                x_axis: [0.001, 0.0, 0.0],
+                y_axis: [0.0, 0.0, -0.001],
+                elements: vec![
+                    element("Label", Place::Rect([100.0, 100.0, 200.0, 50.0]), None),
+                    element("Row/Value", anchored, Some(rows)),
+                ],
+            }],
+            seats: vec![Seat {
+                port: "hardpoint_seat_pilot".into(),
+                frame: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                eyes: Vec::new(),
+            }],
+        }
+    }
+
+    fn view() -> View {
+        View {
+            eye: EyeFrom::Measured([0.0; 3]),
+            seat: None,
+            vertical_fov: 90.0,
+            viewport: [1000.0, 1000.0],
+        }
+    }
+
+    #[test]
+    fn elements_are_found_by_id_and_key() {
+        let hud = hud();
+        let id = ElementId {
+            canvas: "Panel",
+            path: "Row/Value",
+        };
+        assert_eq!(hud.element(id).map(|e| e.path.as_str()), Some("Row/Value"));
+        assert!(hud.element(Mining::Mass).is_none());
+        assert_eq!(hud.by_key("@label").count(), 1);
+        let placed = hud.locate(&view());
+        assert_eq!(placed.len(), 4);
+        assert_eq!(placed.by_key("@label").count(), 1);
+        assert_eq!(placed.find(id).map(|p| p.row), Some(0));
+        assert_eq!(placed.rows(id).count(), 3);
+    }
+
+    #[test]
+    fn every_row_of_a_list_is_placed_a_line_apart() {
+        let hud = hud();
+        let placed = hud.locate(&view());
+        let id = ElementId {
+            canvas: "Panel",
+            path: "Row/Value",
+        };
+        let rows: Vec<&OnScreen> = placed.rows(id).collect();
+        for (n, p) in rows.iter().enumerate() {
+            assert_eq!(p.row, n as u32);
+            // card px (600, 400 + 40n) at half a screen px per card px
+            assert!((p.rect.x - 550.0).abs() < 0.01, "{:?}", p.rect);
+            assert!((p.rect.y - (450.0 + 20.0 * n as f32)).abs() < 0.01);
+            assert!((p.scale[0] - 0.5).abs() < 1e-3 && (p.scale[1] - 0.5).abs() < 1e-3);
+            // the height is the data's, the width is the content's
+            assert!(p.rect.w.abs() < 0.01 && (p.rect.h - 15.0).abs() < 0.01);
+            // 4 em of 20 card px, ending at the point (pivot x = 1)
+            let line = p.line(4.0).expect("a font size");
+            assert!((line.w - 40.0).abs() < 0.01 && (line.x - 510.0).abs() < 0.01);
+            assert!((line.h - 15.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn an_anchored_place_hangs_its_known_size_from_the_pivot() {
+        let place = Place::Anchored {
+            point: [100.0, 50.0],
+            pivot: [0.5, 0.5],
+            size: [None, Some(20.0)],
+        };
+        assert_eq!(place.rect(), [100.0, 40.0, 0.0, 20.0]);
+    }
+
+    #[test]
+    #[ignore = "cooks from the game install; SCREENSCAN_CACHE names the cook cache"]
+    fn the_golem_has_every_mining_element() {
+        let cache = std::env::var_os("SCREENSCAN_CACHE").expect("set SCREENSCAN_CACHE");
+        let hud = Hud::cook("DRAK_Golem", Path::new(&cache)).expect("the Golem cooks");
+        for id in Mining::ALL {
+            assert!(hud.element(id).is_some(), "{id:?} is not in the data");
+        }
+        let mass = hud.element(Mining::Mass).expect("checked above");
+        let style = mass.text.as_ref().expect("a text");
+        assert!(style.font.is_some() && style.px.is_some(), "{style:?}");
+        assert!(mass.bound.as_ref().is_some_and(|b| b.number().is_some()));
+        let resistance = hud.element(Mining::Resistance).expect("checked above");
+        let bound = resistance.bound.as_ref().expect("a bound value");
+        assert_eq!(bound.suffix(), Some("@ea_ui_SymbolPercentage"));
+        for id in [
+            Mining::CompositionAmount,
+            Mining::CompositionName,
+            Mining::CompositionQuality,
+        ] {
+            let repeat = hud.element(id).and_then(|e| e.repeat).expect("a list row");
+            assert!(repeat.rows >= 2, "{id:?}: {repeat:?}");
+            assert!(repeat.offset(1)[1] > 0.0, "{id:?} steps down: {repeat:?}");
+        }
     }
 }

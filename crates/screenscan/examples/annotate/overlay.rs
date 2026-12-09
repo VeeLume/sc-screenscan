@@ -3,7 +3,7 @@
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use image::RgbaImage;
-use sc_screenscan::{OnScreen, Place};
+use sc_screenscan::{OnScreen, ScreenRect};
 
 /// A fixed text: what the reader finds its way by.
 const FIXED: [u8; 3] = [255, 255, 255];
@@ -12,6 +12,15 @@ const VALUE: [u8; 3] = [255, 214, 64];
 const LABEL_BG: [u8; 4] = [0, 0, 0, 190];
 /// An inactive widget's alpha (`--all`).
 const DIM: u8 = 110;
+/// The width drawn for a text whose width its content decides, em.
+const NOMINAL_EMS: f32 = 6.0;
+
+/// The box drawn for an element: a text of undecided size at one em by
+/// [`NOMINAL_EMS`]; `None` for a bare point.
+fn shape(p: &OnScreen) -> Option<ScreenRect> {
+    let r = p.line(NOMINAL_EMS).unwrap_or(p.rect);
+    (r.w > 0.0 || r.h > 0.0).then_some(r)
+}
 
 /// The pixels the annotation covers, as straight-alpha RGBA, ready to be
 /// blended over a frame of the size it was drawn for.
@@ -33,10 +42,14 @@ impl Overlay {
             outline(&mut layer, p, colour(p));
         }
         for p in placed {
-            let text = if kind {
-                format!("{} [{}]", name(&p.element.path), p.element.kind)
-            } else {
-                name(&p.element.path).to_string()
+            // a text says its font size on screen; a list's later rows
+            // only their number
+            let size = p.element.text.as_ref().and_then(|t| t.px);
+            let size = size.map_or(String::new(), |v| format!(" {:.0}px", v * p.scale[1]));
+            let text = match (p.row, kind) {
+                (0, true) => format!("{}{size} [{}]", name(&p.element.path), p.element.kind),
+                (0, false) => format!("{}{size}", name(&p.element.path)),
+                (row, _) => format!("#{}", row + 1),
             };
             let c = colour(p);
             let (tw, th) = measure(font, px, &text);
@@ -110,11 +123,10 @@ fn colour(p: &OnScreen) -> [u8; 4] {
 /// The label's top-left: above the box, else below it, else stacked
 /// higher, the first that overlaps no earlier label and stays on screen.
 fn place_label(p: &OnScreen, w: f32, h: f32, screen: (f32, f32), taken: &[[f32; 4]]) -> [f32; 2] {
-    let r = p.rect;
-    let (x, top, bottom) = match p.element.place {
+    let (x, top, bottom) = match shape(p) {
         // a point's label sits to the right of its cross
-        Place::Point(_) => (r.x + 8.0, r.y - h / 2.0, r.y - h / 2.0),
-        Place::Rect(_) => (r.x, r.y - h - 1.0, r.y + r.h + 1.0),
+        None => (p.rect.x + 8.0, p.rect.y - h / 2.0, p.rect.y - h / 2.0),
+        Some(r) => (r.x, r.y - h - 1.0, r.y + r.h + 1.0),
     };
     let x = x.clamp(0.0, (screen.0 - w).max(0.0));
     let mut tries = vec![[x, top], [x, bottom]];
@@ -135,16 +147,15 @@ fn place_label(p: &OnScreen, w: f32, h: f32, screen: (f32, f32), taken: &[[f32; 
 }
 
 fn outline(layer: &mut RgbaImage, p: &OnScreen, c: [u8; 4]) {
-    let r = p.rect;
-    match p.element.place {
-        Place::Point(_) => {
-            let (cx, cy) = (r.x.round() as i64, r.y.round() as i64);
+    match shape(p) {
+        None => {
+            let (cx, cy) = (p.rect.x.round() as i64, p.rect.y.round() as i64);
             for d in -6..=6 {
                 put(layer, cx + d, cy, c);
                 put(layer, cx, cy + d, c);
             }
         }
-        Place::Rect(_) => {
+        Some(r) => {
             let (x0, y0) = (r.x.round() as i64, r.y.round() as i64);
             let (x1, y1) = ((r.x + r.w).round() as i64, (r.y + r.h).round() as i64);
             for x in x0..=x1 {
