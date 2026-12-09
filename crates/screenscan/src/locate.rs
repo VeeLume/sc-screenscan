@@ -273,7 +273,8 @@ impl Hud {
             return Ok(hud);
         }
 
-        let assets = AssetSource::from_install(&install).map_err(|e| game("opening Data.p4k", &e))?;
+        let assets =
+            AssetSource::from_install(&install).map_err(|e| game("opening Data.p4k", &e))?;
         let data = AssetData::extract(&assets, &AssetConfig::standard())
             .map_err(|e| game("extracting", &e))?;
         let datacore =
@@ -297,8 +298,15 @@ impl Hud {
             .iter()
             .find(|(g, _)| name(g) == ship)
             .ok_or_else(|| Error::NoHud(format!("no vehicle {ship} in {build}")))?;
-        let hull = HullGeometry::read(&assets, vehicle, &vehicle.stock, &vehicles, &visuals, &paths)
-            .ok_or_else(|| Error::NoHud(format!("{ship}: no hull geometry")))?;
+        let hull = HullGeometry::read(
+            &assets,
+            vehicle,
+            &vehicle.stock,
+            &vehicles,
+            &visuals,
+            &paths,
+        )
+        .ok_or_else(|| Error::NoHud(format!("{ship}: no hull geometry")))?;
 
         let mut cards = Vec::new();
         for p in &hull.placements {

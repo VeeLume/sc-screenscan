@@ -14,7 +14,10 @@ use image::{Rgba, RgbaImage};
 use sc_screenscan::{Body, EyeFrom, Hud, OnScreen, Place, View};
 
 #[derive(Parser)]
-#[command(name = "lab", about = "Run sc-screenscan's layers and show what they see")]
+#[command(
+    name = "lab",
+    about = "Run sc-screenscan's layers and show what they see"
+)]
 struct Cli {
     /// Where cooked game data is cached.
     #[arg(long, global = true)]
@@ -131,7 +134,12 @@ fn outline(
         placed.len()
     );
     for card in &hud.cards {
-        println!("  card {} on {}: {} elements", card.canvas, card.root, card.elements.len());
+        println!(
+            "  card {} on {}: {} elements",
+            card.canvas,
+            card.root,
+            card.elements.len()
+        );
     }
     for p in &placed {
         draw(&mut img, p);

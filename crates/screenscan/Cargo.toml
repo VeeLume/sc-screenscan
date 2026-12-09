@@ -12,3 +12,29 @@ sc-holotable = { workspace = true, features = ["installs", "ui", "vehicles", "vi
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+# `examples/annotate`: outline and label what `locate` places, on
+# screenshots or the live game window.
+[dev-dependencies]
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+image = { workspace = true, features = ["png", "jpeg"] }
+ab_glyph = "0.2"
+minifb = "0.29"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Threading",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
+] }
