@@ -70,9 +70,15 @@ struct ViewArgs {
     /// The vehicle's record name.
     #[arg(long, default_value = "DRAK_Golem")]
     ship: String,
-    /// The rendered vertical FOV, degrees.
+    /// The rendered vertical FOV, degrees; default: the install
+    /// profile's, as the pilot seat renders it.
     #[arg(long)]
-    fov: f32,
+    fov: Option<f32>,
+    /// Metres the data's eye is moved along the view (negative: back);
+    /// default: the ship's measured correction
+    /// (`sc_screenscan::EYE_CORRECTIONS`).
+    #[arg(long, allow_hyphen_values = true)]
+    eye_correction: Option<f32>,
     /// The player's body, for the data's eye.
     #[arg(long, value_enum, default_value = "female")]
     body: BodyArg,
@@ -107,6 +113,7 @@ struct Setup {
     hud: Hud,
     eye: EyeFrom,
     fov: f32,
+    eye_correction: f32,
     all: bool,
     list: bool,
     font: FontVec,
@@ -134,10 +141,17 @@ impl Setup {
             hud.seats.len(),
             started.elapsed()
         );
+        let fov = match args.fov {
+            Some(f) => f,
+            None => hud.player_fov(None)?,
+        };
         Ok(Self {
             hud,
             eye,
-            fov: args.fov,
+            fov,
+            eye_correction: args
+                .eye_correction
+                .unwrap_or_else(|| sc_screenscan::eye_correction(&args.ship)),
             all: args.all,
             list: args.list,
             font,
@@ -151,6 +165,7 @@ impl Setup {
             seat: None,
             vertical_fov: self.fov,
             viewport: [w as f32, h as f32],
+            eye_correction: self.eye_correction,
         };
         let Some(at) = self.hud.eye(&view) else {
             bail!(

@@ -39,6 +39,14 @@ const COOK: u32 = 7;
 /// screen scale with.
 const PROBE: f32 = 32.0;
 
+fn surface(card: &Card) -> Surface {
+    Surface {
+        origin: card.origin,
+        x_axis: card.x_axis,
+        y_axis: card.y_axis,
+    }
+}
+
 /// The kind's name alone (`Shape`, not `Shape { svg: ... }`).
 fn kind_name(kind: &WidgetKind) -> String {
     let full = format!("{kind:?}");
@@ -284,10 +292,69 @@ pub struct View {
     pub seat: Option<String>,
     /// The rendered vertical field of view, degrees (for a pilot seat the
     /// larger of the player's setting and the seat's request, within the
-    /// game's limits).
+    /// game's limits): [`Hud::player_view`] reads it from the profile.
     pub vertical_fov: f32,
     /// The captured screen's size, px.
     pub viewport: [f32; 2],
+    /// How far the data's eye ([`EyeFrom::Body`]) is moved along the view,
+    /// metres, negative backwards: 0, or the ship's measured
+    /// [`eye_correction`] ([`Hud::player_view`] sets it). A measured eye
+    /// is never moved.
+    pub eye_correction: f32,
+}
+
+/// The measured gap between the eye the data gives ([`Seat::eye`]) and the
+/// game's real camera, per ship by record name: metres along the view,
+/// negative where the real eye sits further back.
+///
+/// A stand-in for a gap open in sc-holotable (Firefly note 01a22b8c,
+/// "Pilot eye ~2.2 cm forward residual"): there, `r_DisplayInfo`'s camera
+/// position put the data's eye about 2.5 cm in front of the game's in the
+/// Golem (+2.6 cm at a FOV of 60, +2.2 at 84; the Hyun and the MOTH about
+/// 2 cm, the Constellation about 5 cm). With the HUD card some 0.6 m ahead,
+/// a centimetre of eye is about 1.7 % of HUD scale, which is what placed
+/// the Golem's HUD 3.5 % too large at the profile's FOV.
+///
+/// Each value here is fitted on our own captures, by the median scale the
+/// scan panel registers at (1: placed as drawn). The Golem's, on the
+/// labelled screenshots and the 2026-12-09 recording (1440p, the
+/// profile's 63.09°):
+///
+/// | correction | screenshots | recording |
+/// |-----------:|------------:|----------:|
+/// | 0          | 0.966       | 0.963     |
+/// | −0.015     | 0.991       |           |
+/// | −0.020     | 0.999       | 0.997     |
+/// | −0.021     | 1.001       | 0.998     |
+/// | −0.0225    | 1.004       |           |
+/// | −0.025     | 1.008       | 1.005     |
+///
+/// (the old stand-in, 65° and no correction: 1.000 and 0.997). The fit,
+/// −0.021 (−0.0205 on the screenshots, −0.022 on the recording), is 4 mm
+/// short of sc-holotable's −0.025, inside the spread it measured across
+/// FOVs. Ships not listed get no correction until they are measured the
+/// same way.
+///
+/// **Not yet the readers' default.** The card faces the eye almost square
+/// on, so a FOV and an eye distance trade off as a pure scale: at 63.09°,
+/// −0.0202 reproduces the 65° stand-in to 0.15 px over the scan panel and
+/// the charge gauge. Yet even that view reads the labelled screenshots
+/// worse (row name 107 of 115 against 111, row percent 99 against 105,
+/// mass 27 against 28, a sure-and-wrong row name), and so does 65° with
+/// the eye moved 1 mm either way: the scan reader's fitted thresholds are
+/// tuned to the exact pixels of the 65° view (its templates are set at
+/// locate's text size rounded to 0.1 px). At −0.021 the 2026-12-09
+/// recording reads a little better (mass sure-and-wrong 5 → 4, row
+/// quality and row name 1 → 0) and the gauges the same. The readers move
+/// to [`Hud::player_view`] once the scan reader is retuned on it.
+pub const EYE_CORRECTIONS: &[(&str, f32)] = &[("DRAK_Golem", -0.021)];
+
+/// [`EYE_CORRECTIONS`]' value for `ship`; 0 for a ship not measured.
+pub fn eye_correction(ship: &str) -> f32 {
+    EYE_CORRECTIONS
+        .iter()
+        .find(|(s, _)| *s == ship)
+        .map_or(0.0, |(_, c)| *c)
 }
 
 /// Where the eye comes from.
@@ -443,11 +510,10 @@ impl Hud {
     /// The FOV the game renders the player of the primary install at in
     /// `seat`, from their saved settings ([`Player::read`]).
     ///
-    /// Not yet what [`Hud::locate`] places the Golem's HUD right with: at
-    /// the install's 63.09 the labelled screenshots and the 2026-12-09
-    /// recording register at a median scale of 0.966 and 0.963 (the HUD
-    /// drawn 3.5 % smaller than placed), at 65 at 1.000 and 0.997, and
-    /// the scan panel reads worse. Callers still pass their own FOV.
+    /// With the data's eye alone it sizes the Golem's HUD 3.5 % too large
+    /// (the labelled screenshots and the 2026-12-09 recording register at
+    /// a median scale of 0.966 and 0.963 at the install's 63.09): the eye
+    /// needs its measured [`eye_correction`] ([`Hud::player_view`]).
     pub fn player_fov(&self, seat: Option<&str>) -> Result<f32, Error> {
         let player = Player::read()?;
         let fov = player
@@ -457,13 +523,39 @@ impl Hud {
             .ok_or_else(|| Error::GameData("no FOV rule for this seat in this build".into()))
     }
 
+    /// The pilot seat's view for the player of the primary install, `body`
+    /// seated, on a `viewport` px screen: the FOV from their profile
+    /// ([`Hud::player_fov`]), the eye corrected by the ship's measured
+    /// [`eye_correction`]. Set [`View::vertical_fov`] or
+    /// [`View::eye_correction`] after to override either. It places the
+    /// HUD at the scale the game draws it, but the scan reader is still
+    /// tuned to the 65° stand-in: see [`EYE_CORRECTIONS`].
+    pub fn player_view(&self, body: Body, viewport: [f32; 2]) -> Result<View, Error> {
+        Ok(View {
+            eye: EyeFrom::Body(body),
+            seat: None,
+            vertical_fov: self.player_fov(None)?,
+            viewport,
+            eye_correction: eye_correction(&self.ship),
+        })
+    }
+
     /// The camera position `view` puts in its seat; `None` when the seat
     /// isn't in this ship or has no eye for the body.
     pub fn eye(&self, view: &View) -> Option<[f32; 3]> {
         let seat = self.seat(view.seat.as_deref())?;
         match view.eye {
             EyeFrom::Measured(p) => Some(p),
-            EyeFrom::Body(b) => seat.eye(b, view.vertical_fov),
+            EyeFrom::Body(b) => {
+                let eye = seat.eye(b, view.vertical_fov)?;
+                // along the seat's view (the sit frame's +y), as the FOV's
+                // pull moves it
+                let forward = [seat.frame[0][1], seat.frame[1][1], seat.frame[2][1]];
+                let n = forward.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+                Some(std::array::from_fn(|i| {
+                    eye[i] + forward[i] / n * view.eye_correction
+                }))
+            }
         }
     }
 
@@ -488,17 +580,12 @@ impl Hud {
     /// once per row ([`Repeat::rows`]); elements behind the eye are left
     /// out. Empty when [`Hud::eye`] has none.
     pub fn locate(&self, view: &View) -> Located<'_> {
-        let (Some(seat), Some(eye)) = (self.seat(view.seat.as_deref()), self.eye(view)) else {
+        let Some(camera) = self.camera(view) else {
             return Located(Vec::new());
         };
-        let camera = Camera::along(&seat.frame, eye, view.vertical_fov, view.viewport);
         let mut out = Vec::new();
         for card in &self.cards {
-            let surface = Surface {
-                origin: card.origin,
-                x_axis: card.x_axis,
-                y_axis: card.y_axis,
-            };
+            let surface = surface(card);
             for element in &card.elements {
                 let [x, y, w, h] = element.place.rect();
                 for row in 0..element.repeat.map_or(1, |r| r.rows) {
@@ -530,6 +617,23 @@ impl Hud {
             }
         }
         Located(out)
+    }
+
+    /// Where `point` (card px) of `card` lands on screen for `view`; `None`
+    /// behind the eye or without one.
+    pub fn project(&self, view: &View, card: &Card, point: [f32; 2]) -> Option<[f32; 2]> {
+        self.camera(view)?.project(surface(card).point(point))
+    }
+
+    fn camera(&self, view: &View) -> Option<Camera> {
+        let seat = self.seat(view.seat.as_deref())?;
+        let eye = self.eye(view)?;
+        Some(Camera::along(
+            &seat.frame,
+            eye,
+            view.vertical_fov,
+            view.viewport,
+        ))
     }
 
     /// The HUD of the ship whose record name is `ship` (`DRAK_Golem`), from
@@ -847,7 +951,38 @@ mod tests {
             seat: None,
             vertical_fov: 90.0,
             viewport: [1000.0, 1000.0],
+            eye_correction: 0.0,
         }
+    }
+
+    #[test]
+    fn the_data_eye_is_moved_along_the_view_by_the_correction() {
+        let mut hud = hud();
+        hud.seats[0].eyes.push(SeatEye {
+            body: Body::Female,
+            position: [0.0, 0.0, 0.0],
+            forward: [0.0, 1.0, 0.0],
+        });
+        let at = |shift: f32| {
+            let view = View {
+                eye: EyeFrom::Body(Body::Female),
+                vertical_fov: 65.0,
+                eye_correction: shift,
+                ..view()
+            };
+            hud.eye(&view).expect("an eye")
+        };
+        // 65° is the pull's reference: no pull, so only the correction
+        assert_eq!(at(0.0), [0.0, 0.0, 0.0]);
+        assert!((at(-0.02)[1] + 0.02).abs() < 1e-6);
+        assert!(eye_correction("DRAK_Golem") < 0.0);
+        assert_eq!(eye_correction("Test"), 0.0);
+        // a measured eye stays where it was measured
+        let measured = View {
+            eye_correction: -0.02,
+            ..view()
+        };
+        assert_eq!(hud.eye(&measured), Some([0.0; 3]));
     }
 
     #[test]

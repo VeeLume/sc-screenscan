@@ -7,6 +7,11 @@
 //! cargo run --release -p sc-screenscan --example register_probe -- rec \
 //!   --rec <recording dir> [--limit 200] [--out <scratch dir>]
 //! ```
+//! Both locate the HUD with the 65° stand-in and the data's eye, or with
+//! `--player` the install profile's FOV and the ship's measured eye
+//! correction; `--fov <degrees>` and `--eye-correction <metres>` override
+//! either. The median registered scale says how well that view sizes the
+//! HUD (`sc_screenscan::EYE_CORRECTIONS`).
 //! `shots`: every screenshot is registered from scratch (the wide search);
 //! where `truth.json` has a `mass_label_box` the registered `MASS:` label
 //! is compared with it. `rec`: the recording's whole frames in play order,
@@ -35,7 +40,9 @@ struct Args {
     rec: Option<PathBuf>,
     cache: PathBuf,
     ship: String,
-    fov: f32,
+    player: bool,
+    fov: Option<f32>,
+    eye_correction: Option<f32>,
     only: Option<String>,
     out: Option<PathBuf>,
     dump: Option<PathBuf>,
@@ -56,7 +63,9 @@ fn args() -> Result<Args> {
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .join("sc-screenscan"),
         ship: "DRAK_Golem".into(),
-        fov: 65.0,
+        player: false,
+        fov: None,
+        eye_correction: None,
         only: None,
         out: None,
         dump: None,
@@ -72,12 +81,14 @@ fn args() -> Result<Args> {
             "--rec" => a.rec = Some(value()?.into()),
             "--cache" => a.cache = value()?.into(),
             "--ship" => a.ship = value()?,
-            "--fov" => a.fov = value()?.parse()?,
+            "--fov" => a.fov = Some(value()?.parse()?),
+            "--eye-correction" => a.eye_correction = Some(value()?.parse()?),
             "--only" => a.only = Some(value()?),
             "--out" => a.out = Some(value()?.into()),
             "--dump" => a.dump = Some(value()?.into()),
             "--limit" => a.limit = value()?.parse()?,
             "--cold" => a.cold = true,
+            "--player" => a.player = true,
             "--model" => {
                 a.model = match value()?.as_str() {
                     "sim" => Model::Similarity,
@@ -102,20 +113,19 @@ struct Probe<'h> {
     hud: &'h Hud,
     fonts: Fonts,
     texts: HashMap<String, String>,
-    fov: f32,
+    /// The view at 1x1 px: the FOV and eye every size shares.
+    view: View,
     kits: HashMap<(u32, u32), Kit<'h>>,
 }
 
 impl<'h> Probe<'h> {
     fn kit(&mut self, w: u32, h: u32) -> &Kit<'h> {
-        let (hud, fov) = (self.hud, self.fov);
+        let (hud, view) = (self.hud, &self.view);
         let (fonts, texts) = (&self.fonts, &self.texts);
         self.kits.entry((w, h)).or_insert_with(|| {
             let located = hud.locate(&View {
-                eye: EyeFrom::Body(Body::Female),
-                seat: None,
-                vertical_fov: fov,
                 viewport: [w as f32, h as f32],
+                ..view.clone()
             });
             let labels = Labels::prepare(&located, fonts, texts);
             Kit { located, labels }
@@ -246,6 +256,8 @@ fn shots(a: &Args, probe: &mut Probe) -> Result<()> {
     let (mut wide_ms, mut n) = (0.0f32, 0u32);
     let mut errs: Vec<(String, [f32; 2])> = Vec::new();
     let mut panels: Vec<(String, [f32; 2])> = Vec::new();
+    // the registered scale at the MASS: label: 1 where the view is right
+    let mut scales: Vec<f32> = Vec::new();
     for (key, v) in truth
         .as_object()
         .ok_or_else(|| anyhow!("truth.json: not an object"))?
@@ -290,6 +302,7 @@ fn shots(a: &Args, probe: &mut Probe) -> Result<()> {
         };
         let at = mass.map_or([0.0; 2], |m| [m.rect.x, m.rect.y]);
         let mut line = format!("{key}  {}  {ms:.0} ms", summary(&reg, at));
+        scales.push(reg.local(at).0);
         let mut drawn = Vec::new();
         if let Some(b) = boxes(v, "mass_label_box") {
             drawn.push(b);
@@ -329,6 +342,14 @@ fn shots(a: &Args, probe: &mut Probe) -> Result<()> {
 {n} shots, wide search {:.0} ms/shot",
         wide_ms / n.max(1) as f32
     );
+    scales.sort_by(|a, b| a.total_cmp(b));
+    if let (Some(lo), Some(hi)) = (scales.first(), scales.last()) {
+        println!(
+            "  scale: {lo:.3} .. {hi:.3}, median {:.3} (n {})",
+            scales[scales.len() / 2],
+            scales.len()
+        );
+    }
     // a hand-drawn box has its own idea of an edge: what counts is how
     // far a shot is from what the shots agree on
     for (what, v) in [
@@ -511,11 +532,29 @@ fn main() -> Result<()> {
         texts.len(),
         t.elapsed().as_secs_f32() * 1e3
     );
+    // the 65° stand-in the scan reader is tuned to, or the profile's
+    let mut view = if a.player {
+        hud.player_view(Body::Female, [1.0; 2])?
+    } else {
+        View {
+            eye: EyeFrom::Body(Body::Female),
+            seat: None,
+            vertical_fov: 65.0,
+            viewport: [1.0; 2],
+            eye_correction: 0.0,
+        }
+    };
+    view.vertical_fov = a.fov.unwrap_or(view.vertical_fov);
+    view.eye_correction = a.eye_correction.unwrap_or(view.eye_correction);
+    eprintln!(
+        "FOV {:.2}, eye correction {:+.4} m",
+        view.vertical_fov, view.eye_correction
+    );
     let mut probe = Probe {
         hud: &hud,
         fonts,
         texts,
-        fov: a.fov,
+        view,
         kits: HashMap::new(),
     };
     match a.mode.as_str() {

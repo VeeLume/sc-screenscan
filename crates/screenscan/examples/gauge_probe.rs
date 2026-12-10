@@ -64,6 +64,11 @@ enum Cmd {
         /// recording, to compare frame by frame.
         #[arg(long)]
         baseline: Option<PathBuf>,
+        /// Write every traced arc (its x on each row) here as JSON lines,
+        /// after a first line with the charge arc's flat rect and, per
+        /// inset, the ring the data's bend projects ([`ring`]).
+        #[arg(long)]
+        traces: Option<PathBuf>,
         #[command(flatten)]
         setup: SetupArgs,
     },
@@ -85,9 +90,16 @@ struct SetupArgs {
     /// The vehicle's record name.
     #[arg(long, default_value = "DRAK_Golem")]
     ship: String,
+    /// Locate with the install profile's FOV and the ship's measured eye
+    /// correction; default: the 65° stand-in with the data's eye.
+    #[arg(long)]
+    player: bool,
     /// The rendered vertical FOV the locate layer places the HUD with.
-    #[arg(long, default_value_t = 65.0)]
-    fov: f32,
+    #[arg(long)]
+    fov: Option<f32>,
+    /// Metres the data's eye is moved along the view (negative: back).
+    #[arg(long, allow_hyphen_values = true)]
+    eye_correction: Option<f32>,
     /// How far around locate's rect the arc is looked for, px: x,y.
     #[arg(long, value_delimiter = ',', default_values_t = [80.0, 50.0])]
     arc_reach: Vec<f32>,
@@ -136,7 +148,8 @@ struct Setup {
     hud: Hud,
     font: Font,
     forms: Forms,
-    fov: f32,
+    /// The view at 1x1 px: the FOV and eye every size shares.
+    view: View,
     arc_reach: [f32; 2],
     readout_reach: [f32; 2],
     style: StyleFrom,
@@ -179,15 +192,28 @@ impl Setup {
         if let Some(out) = &a.out {
             std::fs::create_dir_all(out)?;
         }
+        let mut view = if a.player {
+            hud.player_view(Body::Female, [1.0; 2])?
+        } else {
+            View {
+                eye: EyeFrom::Body(Body::Female),
+                seat: None,
+                vertical_fov: 65.0,
+                viewport: [1.0; 2],
+                eye_correction: 0.0,
+            }
+        };
+        view.vertical_fov = a.fov.unwrap_or(view.vertical_fov);
+        view.eye_correction = a.eye_correction.unwrap_or(view.eye_correction);
         println!(
-            "{} ({}), FOV {}, forms {forms:?}",
-            hud.ship, hud.build, a.fov
+            "{} ({}), FOV {:.2}, eye correction {:+.4} m, forms {forms:?}",
+            hud.ship, hud.build, view.vertical_fov, view.eye_correction
         );
         Ok(Self {
             hud,
             font,
             forms,
-            fov: a.fov,
+            view,
             arc_reach: two(&a.arc_reach)?,
             readout_reach: two(&a.readout_reach)?,
             style: a.style,
@@ -200,10 +226,8 @@ impl Setup {
     fn placed(&mut self, w: usize, h: usize) -> Result<&Placed> {
         if !self.placed.contains_key(&(w, h)) {
             let view = View {
-                eye: EyeFrom::Body(Body::Female),
-                seat: None,
-                vertical_fov: self.fov,
                 viewport: [w as f32, h as f32],
+                ..self.view.clone()
             };
             let located = self.hud.locate(&view);
             let find = |m: Mining| {
@@ -413,7 +437,59 @@ fn extraction(frame: u32) -> bool {
     (887..=950).contains(&frame) || (1265..=1283).contains(&frame) || frame >= 1463
 }
 
-fn recording(setup: &mut Setup, dir: &Path, dump: &[String], baseline: Option<&Path>) -> Result<()> {
+/// The charge arc's line `inset` card px inside the bend, as the data's
+/// [`Curve`](sc_screenscan::Curve) would draw it if the game bent the flat
+/// track into a ring: the track's length through `fraction` of a circle,
+/// the circle's centre level with the track's middle on the bend's inside,
+/// projected point by point. Bottom end first.
+fn ring(hud: &Hud, view: &View, inset: f32) -> Result<Vec<[f32; 2]>> {
+    let located = hud.locate(view);
+    let on = located
+        .find(Mining::ChargeArc)
+        .ok_or_else(|| anyhow!("no charge arc"))?;
+    let curve = on.element.curve.ok_or_else(|| anyhow!("the arc has no curve"))?;
+    let [x, y, w, h] = on.element.place.rect();
+    let theta = std::f32::consts::TAU * curve.fraction.abs();
+    let radius = h / theta;
+    let side = curve.fraction.signum();
+    let (cx, cy) = (x + w / 2.0 - side * radius, y + h / 2.0);
+    (0..=400)
+        .map(|i| {
+            let phi = theta * (0.5 - i as f32 / 400.0);
+            let p = [
+                cx + side * (radius - inset) * phi.cos(),
+                cy + (radius - inset) * phi.sin(),
+            ];
+            hud.project(view, on.card, p)
+                .ok_or_else(|| anyhow!("the arc is behind the eye"))
+        })
+        .collect()
+}
+
+fn recording(
+    setup: &mut Setup,
+    dir: &Path,
+    dump: &[String],
+    baseline: Option<&Path>,
+    traces: Option<&Path>,
+) -> Result<()> {
+    let mut traces = match traces {
+        Some(p) => {
+            let mut f = std::fs::File::create(p)?;
+            let view = View {
+                viewport: [2560.0, 1440.0],
+                ..setup.view.clone()
+            };
+            let flat = setup.placed(2560, 1440)?.arc;
+            let rings: Vec<Value> = (0..=28)
+                .map(|k| k as f32 * 0.5)
+                .map(|d| Ok(json!({ "inset": d, "points": ring(&setup.hud, &view, d)? })))
+                .collect::<Result<_>>()?;
+            writeln!(f, "{}", json!({ "flat": flat, "rings": rings }))?;
+            Some(f)
+        }
+        None => None,
+    };
     let base: HashMap<String, Value> = match baseline {
         Some(p) => std::fs::read_to_string(p)?
             .lines()
@@ -469,6 +545,16 @@ fn recording(setup: &mut Setup, dir: &Path, dump: &[String], baseline: Option<&P
                     continue;
                 };
                 filled += usize::from(arc.charge(&frame).at.is_some());
+                if let Some(f) = traces.as_mut() {
+                    let xs: Vec<f32> = (arc.top..=arc.bottom)
+                        .filter_map(|y| arc.x_at(y, (0, 0)))
+                        .collect();
+                    writeln!(
+                        f,
+                        "{}",
+                        json!({ "frame": file, "top": arc.top, "bottom": arc.bottom, "xs": xs })
+                    )?;
+                }
                 let seed_y = flat[1] + (BEND[1] + SEED_ROW) * flat[3];
                 if let Some(x) = arc.x_at(seed_y as i32, (0, 0)) {
                     off_x.push(x - (flat[0] + BEND[0] * flat[3]));
@@ -830,8 +916,15 @@ fn main() -> Result<()> {
             dir,
             dump,
             baseline,
+            traces,
             setup,
-        } => recording(&mut Setup::new(&setup)?, &dir, &dump, baseline.as_deref()),
+        } => recording(
+            &mut Setup::new(&setup)?,
+            &dir,
+            &dump,
+            baseline.as_deref(),
+            traces.as_deref(),
+        ),
         Cmd::Video {
             video: file,
             series,

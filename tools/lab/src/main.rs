@@ -1,7 +1,7 @@
 //! The workbench for sc-screenscan.
 //!
 //! ```text
-//! lab outline <image> --ship DRAK_Golem --fov 60 --eye 0,6.61,0.30 [--out x.png]
+//! lab outline <image> --ship DRAK_Golem [--player] [--fov 60] [--eye 0,6.61,0.30] [--out x.png]
 //! lab read <dir or image> --names elements.tsv [--truth truth.json] [--out dir] [-v]
 //! lab replay <recording dir> --names elements.tsv [--truth labels.json] [--dump sights.jsonl] [-v]
 //! lab replay <recording dir> --names elements.tsv --sights sights.jsonl [--set tracker.settle=0.5]
@@ -44,9 +44,8 @@ enum Command {
         /// The vehicle's record name.
         #[arg(long, default_value = "DRAK_Golem")]
         ship: String,
-        /// The rendered vertical FOV, degrees.
-        #[arg(long)]
-        fov: f32,
+        #[command(flatten)]
+        view: session::ViewArgs,
         /// A measured eye in the ship's frame, metres: x,y,z (r_DisplayInfo's
         /// Pos in the ship's zone). Without it the data's eye for --body.
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
@@ -134,7 +133,7 @@ fn main() -> Result<()> {
         Command::Outline {
             image,
             ship,
-            fov,
+            view,
             eye,
             body,
             out,
@@ -146,7 +145,7 @@ fn main() -> Result<()> {
                 ([], BodyArg::Male) => EyeFrom::Body(Body::Male),
                 _ => bail!("--eye takes x,y,z"),
             };
-            outline(&cache, &image, &ship, fov, eye, out, all)
+            outline(&cache, &image, &ship, view, eye, out, all)
         }
         Command::Read {
             path,
@@ -206,7 +205,7 @@ fn outline(
     cache: &Path,
     image: &Path,
     ship: &str,
-    fov: f32,
+    view: session::ViewArgs,
     eye: EyeFrom,
     out: Option<PathBuf>,
     all: bool,
@@ -215,12 +214,15 @@ fn outline(
         .with_context(|| format!("reading {}", image.display()))?
         .to_rgba8();
     let hud = Hud::cook(ship, cache)?;
+    let viewport = [img.width() as f32, img.height() as f32];
     let view = View {
         eye,
-        seat: None,
-        vertical_fov: fov,
-        viewport: [img.width() as f32, img.height() as f32],
+        ..view.view(&hud, viewport)?
     };
+    println!(
+        "FOV {:.2}, eye correction {:+.4} m",
+        view.vertical_fov, view.eye_correction
+    );
     let Some(seat) = hud.seat(None) else {
         bail!("{ship}: no pilot seat among {} seats", hud.seats.len());
     };

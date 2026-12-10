@@ -17,8 +17,10 @@
 //! SCREENSCAN_RECORDINGS="D:\Recordings\Gaming" \
 //!   cargo test -p sc-screenscan --release --test real_gauges -- --ignored --nocapture
 //! ```
-//! `SCREENSCAN_FOV` (default 65) is the view the HUD is located with,
-//! `SCREENSCAN_CACHE` where cooked data is kept.
+//! `SCREENSCAN_FOV` (default 65, the stand-in the readers are tuned to)
+//! and `SCREENSCAN_EYE_CORRECTION` (metres along the view, default 0) are
+//! the view the HUD is located with, `SCREENSCAN_CACHE` where cooked data
+//! is kept.
 
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -67,12 +69,13 @@ fn placed() -> Placed {
         PathBuf::from,
     );
     let hud = Hud::cook("DRAK_Golem", &cache).expect("the Golem's HUD");
-    let fov = std::env::var("SCREENSCAN_FOV").map_or(65.0, |v| v.parse().expect("a FOV"));
+    let var = |k: &str, d: f32| std::env::var(k).map_or(d, |v| v.parse().expect(k));
     let view = View {
         eye: EyeFrom::Body(Body::Female),
         seat: None,
-        vertical_fov: fov,
+        vertical_fov: var("SCREENSCAN_FOV", 65.0),
         viewport: [W as f32, H as f32],
+        eye_correction: var("SCREENSCAN_EYE_CORRECTION", 0.0),
     };
     let located = hud.locate(&view);
     let find = |m: Mining| *located.find(m).unwrap_or_else(|| panic!("no {m:?}"));

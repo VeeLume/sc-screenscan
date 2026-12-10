@@ -1531,6 +1531,7 @@ mod tests {
             seat: None,
             vertical_fov: fov,
             viewport: [w as f32, h as f32],
+            eye_correction: 0.0,
         };
         let reader = ScanReader::new(&hud, &view, &fonts, &texts, &Names::default()).unwrap();
 

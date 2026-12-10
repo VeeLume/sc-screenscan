@@ -28,6 +28,34 @@
 //! rect, [`TRACED`] its measured height. When the data says where the
 //! bend sits, the trace can go and the curve be projected.
 //!
+//! **The bend as a ring: the size fits, the place does not (2026-12-10).**
+//! Read as a ring, the data's bend is the track's length (621.25 card px)
+//! through 0.26 of a circle: radius R = 380.3 card px. The separator
+//! (`Linework`) is centred 7 px inside the track. Taking the circle's
+//! centre level with the flat track's middle, R to the bend's inside
+//! (card x 951.6, y 748.2), and projecting the line d px inside it like
+//! every other element, the 528 traces of the 2026-12-09 recording
+//! (`gauge_probe recording --traces`, at the 65° view) measure:
+//! - **Shape and size: confirmed.** Each trace is a circle to 0.30 px RMS,
+//!   of radius 382.4 screen px (p10–p90 381.8–383.4); the ring projects to
+//!   383.0 at d = 7, and laid on the traces it fits to 0.38 px RMS (the
+//!   best d; 0.48 at 5.5, 1.13 at 0). Its height over the flat rect's is
+//!   0.8795 at d = 5.5 against the traces' 0.8793, so [`TRACED`] is the
+//!   ring's chord, 0.892 × (R − d)/R, with the traced ends about 1.5 px
+//!   short of the line's (d from 5.5 by height, 7 by shape).
+//! - **Place: not reproduced.** The ring has to move 61 px right and 20 px
+//!   down to lie on the traces: its top falls 0.060 of the flat height
+//!   below the rect's against [`BEND`]'s 0.092, its seed row 0.081 left
+//!   of the rect against 0.015 right. Not explained by d (it would take
+//!   d ≈ −55). Inferred, not tested: on the same recording the whole scan
+//!   panel registers (+5, +23) px from where locate puts it, which would
+//!   account for the 20 px down and 5 of the 61 right; the other ~56 are
+//!   close to half the bend's sagitta (59 card px), as if the game centred
+//!   the bent arc's sideways extent on the flat column, not its middle.
+//!
+//! So the ring cannot replace [`BEND`] and [`TRACED`] as stated: the
+//! fitted constants stay, with the size half of them now explained.
+//!
 //! Ported from Starlume's `mod-mining/src/hud/arc.rs`.
 
 use super::image::Frame;
@@ -43,15 +71,17 @@ pub const REF_HEIGHT: f32 = 557.0;
 /// below the rect's. The medians of 528 traces on the 2026-12-09 recording
 /// (Golem, 1440p, a view of 65 degrees), around which the head's position
 /// moved the arc 45 px sideways and 80 px down; a stand-in for the bend
-/// the data lacks.
+/// the data lacks. A ring about the flat track's middle does not give it
+/// (see the module's notes: 61 px left, 20 px up).
 pub const BEND: [f32; 2] = [0.015, 0.092];
 /// The traced separator's height over the flat rect's (the median of the
 /// same traces): bent, the track is shorter on screen than flat. The
-/// data's bend predicts a chord of 0.892 ([`Curve::chord`](crate::Curve::chord)
-/// of 0.26), but the traces' median is 0.879, and texts sized by 0.892
-/// read worse (the mode named on 780 of 836 fracture frames against 813):
-/// the separator is not the bent track's whole length, or the projection
-/// is off by as much.
+/// track's own chord is 0.892 ([`Curve::chord`](crate::Curve::chord) of
+/// 0.26), and texts sized by 0.892 read worse (the mode named on 780 of
+/// 836 fracture frames against 813): the separator is 7 card px inside the
+/// track, a smaller circle through the same angle, whose chord is
+/// 0.892 × (R − d)/R = 0.880 at the d = 5.5 the traces' height fits (the
+/// module's notes).
 pub const TRACED: f32 = 0.88;
 /// The row a trace starts on, in fractions of the rect's height below the
 /// curve's top: inside the overcharge zone, where no marker crosses the
