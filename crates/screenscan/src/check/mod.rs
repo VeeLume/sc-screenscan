@@ -66,18 +66,32 @@ impl<T> Read<T> {
         }
     }
 
-    /// What one read counts for in a vote: its margin, halved when the
-    /// reader itself doubts it. Never nothing: a doubted read still says
-    /// more than no read.
+    /// What one read counts for in a vote: its margin as a share of
+    /// [`FULL_MARGIN`], halved when the reader itself doubts it. Never
+    /// nothing: a doubted read still says more than no read.
+    ///
+    /// The score is not asked. On the labelled recording it tells right
+    /// from wrong only where the digit count is wrong as well (28001 for
+    /// 2800 at 0.54), which the vote keeps apart anyway; the misreads that
+    /// matter (2000, 2808, 2900 for 2800) score 0.76 to 0.92, like right
+    /// reads.
     pub fn weight(&self) -> f32 {
         let m = if self.margin.is_finite() {
-            self.margin
+            self.margin / FULL_MARGIN
         } else {
             0.0
         };
         m.clamp(0.1, 1.0) * if self.sure { 1.0 } else { 0.5 }
     }
 }
+
+/// The margin a read counts in full from. A reader's margin is a share of
+/// the most two shapes allow and real text never reaches that: on the
+/// 2026-12-09 recording the right reads of a number have a median margin
+/// of 0.44 to 0.64 by field (their best tenth 0.57 to 0.70), the wrong
+/// ones mostly under 0.25. So half is a clear read, and the thresholds of
+/// [`consensus::Config`] count in clear reads.
+pub const FULL_MARGIN: f32 = 0.5;
 
 /// One composition row.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

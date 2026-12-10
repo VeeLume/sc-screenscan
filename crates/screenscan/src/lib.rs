@@ -7,11 +7,15 @@
 //! 3. **Cross-check** ([`check`]): values against the game's maths, against
 //!    each other over many frames, or against the caller's data.
 //!
+//! [`session`] joins read and cross-check into one pipeline, frame in,
+//! settled rock out.
+//!
 //! sc-holotable's types stay inside: what this crate hands out is its own.
 
 pub mod check;
 pub mod locate;
 pub mod read;
+pub mod session;
 pub mod spec;
 
 pub use locate::{

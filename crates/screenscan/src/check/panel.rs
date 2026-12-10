@@ -24,8 +24,9 @@ use super::{Field, Mark, Proposal, Rule, Scan};
 pub enum PanelState {
     /// A finished scan: the rules apply.
     Complete,
-    /// The scan is still filling in: no rows yet, 0.00 SCU, or the inert
-    /// row listed before an ore.
+    /// The scan is still filling in: no rows yet, 0.00 SCU, the inert row
+    /// listed before an ore, or rows short of 100 with no difficulty word
+    /// yet.
     Filling,
     /// The game's own incomplete scan under server lag: a lone inert row
     /// at 100.00 % and instability 0.00. The mass may be right; the
@@ -86,6 +87,14 @@ pub fn sum_window(rows: usize) -> std::ops::RangeInclusive<u32> {
 pub fn panel_state(scan: &Scan) -> PanelState {
     let value = |r: &Option<super::Read<u32>>| r.as_ref().map(|r| r.value);
     if scan.rows.is_empty() || value(&scan.volume) == Some(0) {
+        return PanelState::Filling;
+    }
+    // The rows come in one by one and the difficulty word last: a list
+    // that is short with no word under it is still coming (seen: the first
+    // ore row and the inert row, mass and instability already right, for
+    // nine frames). One of the two alone is a misread or glare.
+    let sum: Option<u32> = scan.rows.iter().map(|r| value(&r.percent)).sum();
+    if scan.difficulty.is_none() && sum.is_some_and(|s| s < *sum_window(scan.rows.len()).start()) {
         return PanelState::Filling;
     }
     if let [only] = scan.rows.as_slice() {
@@ -264,6 +273,7 @@ mod tests {
             mass: Some(Read::sure(11153)),
             resistance: Some(Read::sure(0)),
             instability: Some(Read::sure(1377)),
+            difficulty: Some(Read::sure("Easy".to_string())),
             rows: rows(p),
             ..Scan::default()
         }

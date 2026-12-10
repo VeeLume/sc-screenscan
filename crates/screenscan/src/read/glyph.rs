@@ -25,6 +25,12 @@
 //! phases and the look that explains the whole line best. Only what each
 //! glyph is changes: how many there are and where is the first read's.
 //!
+//! **Several views.** Which of two look-alikes leads on one view turns on
+//! how the band was sampled, so no single view's lead is a verdict:
+//! [`decide`] scores every glyph on each view of the band, takes the
+//! char that scores best over all of them, and says whether the views
+//! read the line alike. Only then is a reading sure.
+//!
 //! **Margins.** Two chars' scores at one spot differ by at most 1 minus
 //! the likeness of their shapes: an 8 and a 0 that are 0.9 alike can never
 //! be more than 0.1 apart, a 1 and an 8 easily 0.5. A glyph's
@@ -388,6 +394,10 @@ pub struct Params {
     /// put it, px: the first read's pens are good to half a pixel, and a
     /// glyph free to wander finds another char's shape in its neighbour.
     pub reach: f32,
+    /// A glyph at a line's free end that scores this much under the
+    /// weakest of the others is no part of the line
+    /// ([`LineRead::trimmed`]).
+    pub stranger: f32,
 }
 
 impl Default for Params {
@@ -401,6 +411,7 @@ impl Default for Params {
             base_tol: 1.0,
             same_spot: 1.0,
             reach: 0.75,
+            stranger: 0.2,
         }
     }
 }
@@ -464,6 +475,54 @@ impl LineRead {
     /// well is more.
     pub fn evidence(&self, bias: f32) -> f32 {
         self.glyphs.iter().map(|g| g.score - bias).sum()
+    }
+
+    /// The line without the glyphs at its free end that match far worse
+    /// than the rest, and how many those were.
+    ///
+    /// What stands beside a value (a world marker's edge, a rock's rim)
+    /// takes a digit's shape well enough to pass the matcher's floor, and
+    /// a number that may have one digit more reads it as that digit:
+    /// `2423` as `24236`. The line's own glyphs are drawn alike and score
+    /// alike; the stranger scores well under them. So from the end the
+    /// layout does not pin (`grammar.ends` for the last glyph,
+    /// `grammar.starts` for the first), a glyph more than `gap` under the
+    /// weakest of the others goes, while its slot keeps its least count
+    /// and a number its first digit is no zero.
+    pub fn trimmed(&self, grammar: &Grammar, gap: f32) -> (LineRead, usize) {
+        let mut glyphs = self.glyphs.clone();
+        let count = |g: &[GlyphRead], slot: usize| g.iter().filter(|o| o.slot == slot).count();
+        loop {
+            let n = glyphs.len();
+            if n < 2 {
+                break;
+            }
+            let weakest = |skip: usize| {
+                let others = glyphs.iter().enumerate().filter(|(i, _)| *i != skip);
+                others.map(|(_, g)| g.score).fold(1.0, f32::min)
+            };
+            let spare = |g: &GlyphRead| count(&glyphs, g.slot) > grammar.slots[g.slot].min.max(1);
+            let (first, last) = (glyphs[0], glyphs[n - 1]);
+            // without the first glyph the next one leads its slot
+            let leads = |g: &GlyphRead| {
+                grammar.allows(g.slot, 0, count(&glyphs, g.slot) - 1, g.ch)
+            };
+            if grammar.ends.is_none() && spare(&last) && last.score < weakest(n - 1) - gap {
+                glyphs.pop();
+            } else if grammar.starts.is_none()
+                && spare(&first)
+                && glyphs[1].slot == first.slot
+                && leads(&glyphs[1])
+                && first.score < weakest(0) - gap
+            {
+                glyphs.remove(0);
+            } else {
+                break;
+            }
+        }
+        let dropped = self.glyphs.len() - glyphs.len();
+        let text = glyphs.iter().map(|g| g.ch).collect();
+        (LineRead { text, glyphs }, dropped)
     }
 }
 
@@ -769,6 +828,90 @@ fn score_at(band: &Gray, g: &Tpl, x: i64, y: i64) -> Option<f32> {
     (var > 1e-6).then(|| dot / var.sqrt())
 }
 
+/// One char a glyph may be on one view: its best score within reach of
+/// the glyph's place, and where.
+#[derive(Clone, Copy, Debug)]
+struct Cand {
+    ch: char,
+    score: f32,
+    x: f32,
+    y: f32,
+    advance: f32,
+}
+
+/// Per glyph of `first`, every char its slot allows as `set` scores it on
+/// `band`, best first. `None` when a glyph has no char that fits the band.
+fn candidates(
+    band: &Gray,
+    first: &LineRead,
+    grammar: &Grammar,
+    set: &GlyphSet,
+    p: &Params,
+    shift: (f32, f32),
+) -> Option<Vec<Vec<Cand>>> {
+    // the integer offsets that put a template's `at` within reach of `want`
+    let near = |want: f32, at: f32| {
+        let d = want - at;
+        ((d - p.reach).ceil() as i64)..=((d + p.reach).floor() as i64)
+    };
+    let mut out = Vec::with_capacity(first.glyphs.len());
+    for (i, g) in first.glyphs.iter().enumerate() {
+        // its index in its slot and the slot's count
+        let index = first.glyphs[..i].iter().filter(|o| o.slot == g.slot).count();
+        let count = first.glyphs.iter().filter(|o| o.slot == g.slot).count();
+        let mut chars: Vec<Cand> = Vec::new();
+        for t in &set.glyphs {
+            if !grammar.allows(g.slot, index, count, t.ch) {
+                continue;
+            }
+            for y in near(g.y - shift.1, t.base) {
+                for x in near(g.x - shift.0, t.pen) {
+                    let Some(score) = score_at(band, t, x, y) else { continue };
+                    let at = Cand {
+                        ch: t.ch,
+                        score,
+                        x: x as f32 + t.pen + shift.0,
+                        y: y as f32 + t.base + shift.1,
+                        advance: t.adv,
+                    };
+                    match chars.iter_mut().find(|c| c.ch == t.ch) {
+                        Some(c) if c.score >= score => {}
+                        Some(c) => *c = at,
+                        None => chars.push(at),
+                    }
+                }
+            }
+        }
+        if chars.is_empty() {
+            return None;
+        }
+        chars.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out.push(chars);
+    }
+    Some(out)
+}
+
+/// The set of `sets` that explains the whole line best on `band` (a line
+/// has one look), and what it says of each glyph.
+fn opinion<'s>(
+    band: &Gray,
+    first: &LineRead,
+    grammar: &Grammar,
+    sets: &'s [GlyphSet],
+    p: &Params,
+    shift: (f32, f32),
+) -> Option<(&'s GlyphSet, Vec<Vec<Cand>>)> {
+    let mut best: Option<(f32, &GlyphSet, Vec<Vec<Cand>>)> = None;
+    for set in sets {
+        let Some(chars) = candidates(band, first, grammar, set, p, shift) else { continue };
+        let total: f32 = chars.iter().map(|c| c[0].score).sum();
+        if best.as_ref().is_none_or(|b| total > b.0) {
+            best = Some((total, set, chars));
+        }
+    }
+    best.map(|(_, set, chars)| (set, chars))
+}
+
 /// `first` decided again, glyph by glyph, on `band`: another view of the
 /// band `first` was read on (the same pixels' geometry). Each glyph stays
 /// within [`Params::reach`] of where it is and in its slot of `grammar`;
@@ -783,66 +926,146 @@ pub fn second_look(
     sets: &[GlyphSet],
     p: &Params,
 ) -> Option<LineRead> {
-    // per glyph: its index in its slot and the slot's count
-    let mut places = Vec::with_capacity(first.glyphs.len());
+    let (set, chars) = opinion(band, first, grammar, sets, p, (0.0, 0.0))?;
+    let glyphs: Vec<GlyphRead> = chars
+        .iter()
+        .zip(&first.glyphs)
+        .map(|(c, g)| GlyphRead {
+            ch: c[0].ch,
+            x: c[0].x,
+            y: c[0].y,
+            advance: c[0].advance,
+            slot: g.slot,
+            score: c[0].score,
+            runner_up: c.get(1).map(|o| (o.ch, c[0].score - o.score)),
+            margin: c[1..]
+                .iter()
+                .map(|o| set.clear_of(c[0].ch, c[0].score, o.ch, o.score))
+                .fold(1.0, f32::min),
+        })
+        .collect();
+    Some(LineRead {
+        text: glyphs.iter().map(|g| g.ch).collect(),
+        glyphs,
+    })
+}
+
+/// One view of a line's band and the templates that view is read with.
+#[derive(Clone, Copy, Debug)]
+pub struct Witness<'a> {
+    pub band: &'a Gray,
+    pub sets: &'a [GlyphSet],
+    /// Where this view's samples lie in the band the line was read on,
+    /// px (x, y): (0.5, 0.5) for a view sampled half a pixel right and
+    /// down, in which every glyph stands half a pixel left and up.
+    pub shift: (f32, f32),
+}
+
+/// What several views of one line make of it together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Verdict {
+    /// Each glyph as the views score it together: its score the mean of
+    /// theirs, its margin the mean of its margins on each.
+    pub line: LineRead,
+    /// Per view given, whether it was heard: a view whose best reading
+    /// of a digit scores under the floor does not show the line.
+    pub heard: Vec<bool>,
+    /// Whether every view heard reads every glyph as the line has it.
+    pub unanimous: bool,
+}
+
+/// `first` decided by several views of its band together.
+///
+/// Two digits that differ by a hole or a gap a pixel wide (0, 6, 8, 9; 3
+/// and 9; 5 and 6) are told apart by a hundredth of a score, and which of
+/// them leads on one view turns on how the band happened to be sampled:
+/// the same frame read half a pixel aside reads another digit. One view's
+/// lead is therefore no verdict. Each view scores every char a glyph may
+/// be ([`second_look`]'s way: the glyphs stay where `first` put them);
+/// the char with the best mean score over the views is the glyph, and a
+/// line the views do not all read alike is marked: a wrong digit seldom
+/// leads on every view, a right one mostly does.
+///
+/// A view takes part when its weakest glyph that could be something else
+/// scores `floor`: a point or a unit the grammar fixes says nothing about
+/// whether the view shows the digits. `None` when no view does.
+pub fn decide(
+    first: &LineRead,
+    grammar: &Grammar,
+    witnesses: &[Witness],
+    p: &Params,
+    floor: f32,
+) -> Option<Verdict> {
+    /// A view heard: the set that explains the line best on it, and what
+    /// that says of each glyph.
+    struct Said<'a> {
+        set: &'a GlyphSet,
+        chars: Vec<Vec<Cand>>,
+    }
+    let mut heard = vec![false; witnesses.len()];
+    let mut said: Vec<Said> = Vec::new();
+    for (w, h) in witnesses.iter().zip(&mut heard) {
+        let Some((set, chars)) =
+            opinion(w.band, first, grammar, w.sets, p, w.shift)
+        else {
+            continue;
+        };
+        let weakest = chars
+            .iter()
+            .filter(|c| c.len() > 1)
+            .map(|c| c[0].score)
+            .fold(1.0, f32::min);
+        if weakest >= floor {
+            *h = true;
+            said.push(Said { set, chars });
+        }
+    }
+    if said.is_empty() {
+        return None;
+    }
+    let n = said.len() as f32;
+    let mut unanimous = true;
+    let mut glyphs = Vec::with_capacity(first.glyphs.len());
     for (i, g) in first.glyphs.iter().enumerate() {
-        let before = first.glyphs[..i].iter().filter(|o| o.slot == g.slot).count();
-        let count = first.glyphs.iter().filter(|o| o.slot == g.slot).count();
-        places.push((before, count));
+        // a char's score on a view: 0 where the view has none for it
+        let on = |chars: &[Cand], ch: char| chars.iter().find(|c| c.ch == ch).map_or(0.0, |c| c.score);
+        let mean = |ch: char| said.iter().map(|v| on(&v.chars[i], ch)).sum::<f32>() / n;
+        let mut ranked: Vec<(char, f32)> =
+            said[0].chars[i].iter().map(|c| (c.ch, mean(c.ch))).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let (ch, score) = ranked[0];
+        unanimous &= said.iter().all(|v| v.chars[i][0].ch == ch);
+        let margin = ranked[1..]
+            .iter()
+            .map(|&(other, _)| {
+                said.iter()
+                    .map(|v| v.set.clear_of(ch, on(&v.chars[i], ch), other, on(&v.chars[i], other)))
+                    .sum::<f32>()
+                    / n
+            })
+            .fold(1.0, f32::min);
+        // where the first view heard puts it
+        let at = &said[0].chars[i];
+        let at = at.iter().find(|c| c.ch == ch).unwrap_or(&at[0]);
+        glyphs.push(GlyphRead {
+            ch,
+            x: at.x,
+            y: at.y,
+            advance: at.advance,
+            slot: g.slot,
+            score,
+            runner_up: ranked.get(1).map(|o| (o.0, score - o.1)),
+            margin,
+        });
     }
-    // the integer offsets that put a template's `at` within reach of `want`
-    let near = |want: f32, at: f32| {
-        let d = want - at;
-        ((d - p.reach).ceil() as i64)..=((d + p.reach).floor() as i64)
-    };
-    let mut best: Option<(f32, LineRead)> = None;
-    for set in sets {
-        let mut glyphs = Vec::with_capacity(first.glyphs.len());
-        let mut total = 0.0;
-        for (g, &(index, count)) in first.glyphs.iter().zip(&places) {
-            // per char: its best score and where
-            let mut chars: Vec<(char, f32, f32, f32, f32)> = Vec::new();
-            for t in &set.glyphs {
-                if !grammar.allows(g.slot, index, count, t.ch) {
-                    continue;
-                }
-                for y in near(g.y, t.base) {
-                    for x in near(g.x, t.pen) {
-                        let Some(s) = score_at(band, t, x, y) else { continue };
-                        let at = (t.ch, s, x as f32 + t.pen, y as f32 + t.base, t.adv);
-                        match chars.iter_mut().find(|c| c.0 == t.ch) {
-                            Some(c) if c.1 >= s => {}
-                            Some(c) => *c = at,
-                            None => chars.push(at),
-                        }
-                    }
-                }
-            }
-            chars.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let Some(&(ch, score, x, y, advance)) = chars.first() else {
-                break;
-            };
-            total += score;
-            glyphs.push(GlyphRead {
-                ch,
-                x,
-                y,
-                advance,
-                slot: g.slot,
-                score,
-                runner_up: chars.get(1).map(|c| (c.0, score - c.1)),
-                margin: chars[1..]
-                    .iter()
-                    .map(|c| set.clear_of(ch, score, c.0, c.1))
-                    .fold(1.0, f32::min),
-            });
-        }
-        if glyphs.len() == first.glyphs.len() && best.as_ref().is_none_or(|b| total > b.0) {
-            let text = glyphs.iter().map(|g| g.ch).collect();
-            best = Some((total, LineRead { text, glyphs }));
-        }
-    }
-    best.map(|b| b.1)
+    Some(Verdict {
+        line: LineRead {
+            text: glyphs.iter().map(|g| g.ch).collect(),
+            glyphs,
+        },
+        heard,
+        unanimous,
+    })
 }
 
 #[cfg(test)]
@@ -1128,6 +1351,122 @@ mod tests {
         let both = second_look(&view, &first, &n, &[other, s.clone()], &p).unwrap();
         assert_eq!(both.text, "708");
         assert!(both.score() > 0.99, "{}", both.score());
+    }
+
+    #[test]
+    fn views_decide_together_and_say_when_they_differ() {
+        let n = Grammar::number((1, 3), 0, None);
+        let (s, p) = (set(ALL), params());
+        let sets = std::slice::from_ref(&s);
+        let first = read_line(&band("788", 48, (3.0, 1.0)), &s, &n, &p).unwrap();
+        let (ink, view) = (band("788", 48, (3.0, 1.0)), band("708", 48, (3.0, 1.0)));
+        let on = |band| Witness { band, sets, shift: (0.0, 0.0) };
+        // two views that show the same line: it, and unanimous
+        let same = decide(&first, &n, &[on(&ink), on(&ink)], &p, 0.6).unwrap();
+        assert_eq!((same.line.text.as_str(), same.unanimous), ("788", true));
+        assert_eq!(same.heard, vec![true, true]);
+        assert!(same.line.margin() > 0.7, "{}", same.line.margin());
+        // one shows an 8, one a 0: a toss-up between the two, and marked
+        let split = decide(&first, &n, &[on(&ink), on(&view)], &p, 0.6).unwrap();
+        assert!(!split.unanimous);
+        assert!(split.line.glyphs[1].margin.abs() < 0.05, "{:?}", split.line.glyphs[1]);
+        assert!(split.line.glyphs[0].margin > 0.7 && split.line.glyphs[2].margin > 0.7);
+        // two against one: the two decide, and the line stays marked
+        let two = decide(&first, &n, &[on(&ink), on(&view), on(&view)], &p, 0.6).unwrap();
+        assert_eq!((two.line.text.as_str(), two.unanimous), ("708", false));
+        // a view that does not show the line is not heard, and nothing
+        // heard is no verdict
+        let blank = Gray::new(48, 13);
+        let alone = decide(&first, &n, &[on(&ink), on(&blank)], &p, 0.6).unwrap();
+        assert_eq!((alone.line.text.as_str(), alone.heard.clone()), ("788", vec![true, false]));
+        assert_eq!(decide(&first, &n, &[on(&blank)], &p, 0.6), None);
+    }
+
+    #[test]
+    fn a_view_is_judged_by_its_digits_not_by_what_the_grammar_fixes() {
+        let n = Grammar::number((1, 2), 1, None);
+        let (s, p) = (set(ALL), params());
+        let sets = std::slice::from_ref(&s);
+        let first = read_line(&band("7.8", 48, (3.0, 1.0)), &s, &n, &p).unwrap();
+        assert_eq!(first.text, "7.8");
+        // on the view a bar stands where the point was: its digits still
+        // show the line
+        let mut view = band("7.8", 48, (3.0, 1.0));
+        let point = first.glyphs[1];
+        for y in 0..view.h {
+            for x in point.x as usize..(point.x + point.advance) as usize {
+                view.v[y * view.w + x] = if y == 2 { 1.0 } else { 0.0 };
+            }
+        }
+        let v = decide(&first, &n, &[Witness { band: &view, sets, shift: (0.0, 0.0) }], &p, 0.6);
+        let v = v.unwrap();
+        assert_eq!((v.line.text.as_str(), v.heard.clone()), ("7.8", vec![true]));
+        assert!(v.line.glyphs[1].score < 0.6, "{:?}", v.line.glyphs[1]);
+    }
+
+    #[test]
+    fn a_view_sampled_aside_is_read_where_its_glyphs_stand() {
+        let n = Grammar::number((1, 3), 0, None);
+        let (s, p) = (set(ALL), params());
+        let sets = std::slice::from_ref(&s);
+        let first = read_line(&band("708", 48, (3.0, 1.0)), &s, &n, &p).unwrap();
+        // the same line sampled a pixel right and down stands a pixel
+        // left and up in its view
+        let aside = band("708", 48, (2.0, 0.0));
+        let told = Witness { band: &aside, sets, shift: (1.0, 1.0) };
+        let v = decide(&first, &n, &[told], &p, 0.6).unwrap();
+        assert_eq!(v.line.text, "708");
+        assert!(v.line.score() > 0.99, "{}", v.line.score());
+        // and is given back where the line was read
+        assert_eq!(v.line.glyphs[0].x, first.glyphs[0].x);
+        // untold, the glyphs are out of reach
+        let untold = Witness { band: &aside, sets, shift: (0.0, 0.0) };
+        let off = decide(&first, &n, &[untold], &p, 0.6);
+        assert!(off.as_ref().is_none_or(|v| v.line.score() < 0.9), "{off:?}");
+    }
+
+    #[test]
+    fn a_stranger_at_a_lines_free_end_is_cut_off() {
+        // a line of glyphs with these scores, all in the grammar's slot 0
+        let line = |scores: &[f32], chars: &str| {
+            let glyphs: Vec<GlyphRead> = scores
+                .iter()
+                .zip(chars.chars())
+                .enumerate()
+                .map(|(i, (&score, ch))| GlyphRead {
+                    ch,
+                    x: 6.0 * i as f32,
+                    y: 10.0,
+                    advance: 6.0,
+                    slot: 0,
+                    score,
+                    runner_up: None,
+                    margin: 1.0,
+                })
+                .collect();
+            LineRead { text: chars.into(), glyphs }
+        };
+        let n = Grammar::number((1, 6), 0, None);
+        let cut = |l: &LineRead, g: &Grammar| {
+            let (t, dropped) = l.trimmed(g, 0.2);
+            (t.text, dropped)
+        };
+        // clutter after the last digit scores far under the digits
+        let l = line(&[0.9, 0.88, 0.91, 0.9, 0.5], "24236");
+        assert_eq!(cut(&l, &n), ("2423".into(), 1));
+        // a line that is weak all over keeps its end
+        let weak = line(&[0.6, 0.55, 0.6, 0.5], "2423");
+        assert_eq!(cut(&weak, &n), ("2423".into(), 0));
+        // an end the layout pins is the line's
+        assert_eq!(cut(&l, &n.clone().ending(30.0, 2.0)), ("24236".into(), 0));
+        // from the left, when that end is free; never down to a leading 0
+        let lead = line(&[0.5, 0.9, 0.9], "753");
+        assert_eq!(cut(&lead, &n), ("53".into(), 1));
+        assert_eq!(cut(&lead, &n.clone().starting(0.0, 2.0)), ("753".into(), 0));
+        assert_eq!(cut(&line(&[0.5, 0.9, 0.9], "703"), &n), ("703".into(), 0));
+        // a slot keeps its least count
+        let two = Grammar::new(vec![Slot::new("0123456789", 2, 2)]);
+        assert_eq!(cut(&line(&[0.9, 0.5], "24"), &two), ("24".into(), 0));
     }
 
     #[test]

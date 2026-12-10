@@ -19,8 +19,9 @@
 //! whatever is behind the HUD. [`Features`] holds both, from the brightest
 //! colour channel: *ink* (a ramp high up, where only the near-saturated
 //! text is) and *shadow* (the grey closing minus the channel: thin dark
-//! lines). Over a planet or the sun everything saturates and the ink is
-//! gone; the shadow stays.
+//! lines). Over a planet or the sun the brightest channel saturates and
+//! its ink is gone, while a bright background is seldom as bright in
+//! every channel: [`Features::ink_of`] takes the ink per channel.
 //!
 //! **NCC.** [`Template`] and [`Scorer`] score a template directly at a
 //! range of positions (one dot product each, from summed-area tables). The
@@ -472,6 +473,25 @@ impl Features {
         }
     }
 
+    /// The ink of text of any colour over any background: each channel's
+    /// ink against that channel's own background, and per pixel the most
+    /// of the three.
+    ///
+    /// The brightest channel alone loses text over a bright background
+    /// that is not grey: over a sunlit sky (red 249, blue 221) white text
+    /// stands 6 levels out in red and 34 in blue, so the largest of the
+    /// channels is flat where the smallest still shows every glyph. Over a
+    /// grey or dark background the three inks agree and the most of them
+    /// is the brightest channel's.
+    pub fn ink_of(channels: [&Gray; 3], p: &InkParams) -> Gray {
+        let [r, g, b] = channels.map(|c| Self::ink(c, p));
+        let mut out = r;
+        for (o, (g, b)) in out.v.iter_mut().zip(g.v.iter().zip(&b.v)) {
+            *o = o.max(*g).max(*b);
+        }
+        out
+    }
+
     /// The ink map alone, for a reader that matches nothing on the shadow.
     pub fn ink(value: &Gray, p: &InkParams) -> Gray {
         if p.open == 0 {
@@ -624,6 +644,35 @@ pub fn clear_view(
     }
     let (_, peak, over) = best?;
     Some(over.map(|v| ((v / peak - p.lo) / (1.0 - p.lo)).clamp(0.0, 1.0)))
+}
+
+/// A text band as the whole range of its ink shows it, 0 (background) to
+/// 1 (the text's peak): for text no colour channel shows unclipped
+/// ([`clear_view`] has nothing), read with templates that keep a glyph's
+/// holes where the ink's ramp, and the templates drawn for it, close them.
+///
+/// `level`: how far each pixel stands from its background towards
+/// saturation ([`Features::ink_of`] with a ramp from 0 to 1); `ink` and
+/// `cols` say where the text is, as for [`clear_view`]; of `p` its `ink`
+/// and `lo` count. `None` when there is too little text to take a peak
+/// from.
+pub fn plain_view(level: &Gray, ink: &Gray, cols: Range<usize>, p: &ClearParams) -> Option<Gray> {
+    if (level.w, level.h) != (ink.w, ink.h) {
+        return None;
+    }
+    let cols = cols.start.min(ink.w)..cols.end.min(ink.w);
+    let mut on: Vec<f32> = (0..ink.h)
+        .flat_map(|y| cols.clone().map(move |x| y * ink.w + x))
+        .filter(|&i| ink.v[i] >= p.ink)
+        .map(|i| level.v[i])
+        .collect();
+    if on.len() < 8 {
+        return None;
+    }
+    // the peak as in a clear view: the footprint's brightest tenth
+    on.sort_by(|a, b| b.total_cmp(a));
+    let peak = on[on.len() / 10].max(1e-3);
+    Some(level.map(|v| ((v / peak - p.lo) / (1.0 - p.lo)).clamp(0.0, 1.0)))
 }
 
 // ── NCC ─────────────────────────────────────────────────────────────────────
@@ -1185,5 +1234,43 @@ pub(crate) mod tests {
         assert!(clear_view([&r, &speck, &speck], &filled, 0..40, &p).is_none());
         // sizes that disagree are no view either
         assert!(clear_view([&r, &Gray::new(4, 4), &speck], &filled, 0..40, &p).is_none());
+    }
+
+    #[test]
+    fn ink_of_each_channel_keeps_white_text_over_a_bright_sky() {
+        let (cover, _) = ring();
+        // a sunlit sky: red near saturation, blue well under it; white
+        // text is 255 in all three
+        let on = |sky: f32| cover.map(|k| sky + (255.0 - sky) * k);
+        let (r, g, b) = (on(249.0), on(242.0), on(221.0));
+        let p = InkParams { lo: 0.3, hi: 1.0, open: 9, ..InkParams::default() };
+        // the brightest channel is red: 6 levels of text, no ink
+        let brightest = Features::ink(&r, &p);
+        assert!(brightest.get(26, 12) < 0.05, "{}", brightest.get(26, 12));
+        // blue shows the stroke, and the ring's hole stays empty
+        let ink = Features::ink_of([&r, &g, &b], &p);
+        assert!(ink.get(26, 12) > 0.5, "{}", ink.get(26, 12));
+        assert_eq!(ink.get(20, 12), 0.0);
+        assert_eq!(ink.get(3, 3), 0.0);
+        // over a grey background the three channels agree with the
+        // brightest one
+        let grey = cover.map(|k| 60.0 + 195.0 * k);
+        assert_eq!(Features::ink_of([&grey, &grey, &grey], &p), Features::ink(&grey, &p));
+    }
+
+    #[test]
+    fn a_plain_view_is_the_level_up_to_the_texts_peak() {
+        let (cover, filled) = ring();
+        // text that stands half the way to saturation, over faint texture
+        let level = cover.map(|k| 0.05 + 0.45 * k);
+        let p = ClearParams::default();
+        let view = plain_view(&level, &filled, 0..40, &p).unwrap();
+        // the stroke is the peak, the hole and the texture are cut off
+        assert!(view.get(26, 12) > 0.95, "{}", view.get(26, 12));
+        assert_eq!(view.get(20, 12), 0.0);
+        assert_eq!(view.get(3, 3), 0.0);
+        // no footprint in the columns asked, or sizes that disagree: none
+        assert!(plain_view(&level, &filled, 0..10, &p).is_none());
+        assert!(plain_view(&Gray::new(4, 4), &filled, 0..40, &p).is_none());
     }
 }

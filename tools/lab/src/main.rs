@@ -3,7 +3,8 @@
 //! ```text
 //! lab outline <image> --ship DRAK_Golem --fov 60 --eye 0,6.61,0.30 [--out x.png]
 //! lab read <dir or image> --names elements.tsv [--truth truth.json] [--out dir] [-v]
-//! lab replay <recording dir> --names elements.tsv [--limit 200]
+//! lab replay <recording dir> --names elements.tsv [--truth labels.json] [--dump sights.jsonl] [-v]
+//! lab replay <recording dir> --names elements.tsv --sights sights.jsonl [--set tracker.settle=0.5]
 //! ```
 //! `read` and `replay` take the fonts and texts from the install whose
 //! `Data.p4k` is `--p4k` or `SCREENSCAN_P4K`. `--out` saves crops of the
@@ -84,8 +85,8 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Read a recording's whole frames in play order, tracking, and
-    /// compare with its recorded reads (`reads.jsonl`).
+    /// Run a recording's whole frames through the session pipeline, in
+    /// play order: what each rock visit settled on, when, and every flip.
     Replay {
         dir: PathBuf,
         #[command(flatten)]
@@ -93,6 +94,27 @@ enum Command {
         /// Stop after this many whole frames.
         #[arg(long, default_value_t = usize::MAX)]
         limit: usize,
+        /// Hand labels of the recording (`visits` and `frames`): the raw
+        /// reads and the settled values are scored against them.
+        #[arg(long)]
+        truth: Option<PathBuf>,
+        /// Keep every frame's sight here (JSON lines), for --sights.
+        #[arg(long)]
+        dump: Option<PathBuf>,
+        /// Replay sights kept by --dump instead of reading the frames.
+        #[arg(long)]
+        sights: Option<PathBuf>,
+        /// A threshold of the pipeline, `key=value`: `tracker.settle=0.5`,
+        /// `gone_after_ms=2000`.
+        #[arg(long)]
+        set: Vec<String>,
+        /// Also print the agreement with the recorded reads (`reads.jsonl`).
+        #[arg(long)]
+        recorded: bool,
+        /// With --sights and --truth: also start the follower afresh at
+        /// every labelled frame, and count what settles wrong from there.
+        #[arg(long)]
+        starts: bool,
         /// A line per frame.
         #[arg(short, long)]
         verbose: bool,
@@ -149,12 +171,27 @@ fn main() -> Result<()> {
             dir,
             source,
             limit,
+            truth,
+            dump,
+            sights,
+            set,
+            recorded,
+            starts,
             verbose,
         } => replay::run(
-            &session::Session::load(&cache, &source)?,
-            &dir,
-            limit,
-            verbose,
+            &cache,
+            &source,
+            &replay::Args {
+                dir: &dir,
+                limit,
+                verbose,
+                truth: truth.as_deref(),
+                dump: dump.as_deref(),
+                sights: sights.as_deref(),
+                set: &set,
+                recorded,
+                starts,
+            },
         ),
     }
 }

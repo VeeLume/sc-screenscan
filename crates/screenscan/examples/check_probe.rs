@@ -24,8 +24,11 @@ use sc_screenscan::check::{
 };
 use serde_json::Value as Json;
 
-/// The margin given to a value the recording flags unsure (it has none).
-const UNSURE_MARGIN: f32 = 0.5;
+/// The margin given to a value the recording flags unsure (it has none):
+/// the check layer's full margin, so such a read counts half a clear one.
+/// A stand-in. The thresholds are set on this crate's own reads with
+/// their real margins: `lab replay --truth`.
+const UNSURE_MARGIN: f32 = sc_screenscan::check::FULL_MARGIN;
 
 struct Opts {
     path: String,

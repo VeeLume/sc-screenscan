@@ -18,11 +18,23 @@
 //!   into the others), then each place on its own, so 8511, 8011, 6811 and
 //!   8861 give 8811 though no read had it. A value is *settled* once its
 //!   weakest digit leads clearly and stays so until another value settles;
-//!   that flip is reported as a [`Change`].
+//!   that flip is reported as a [`Change`]. The mass needs more behind it
+//!   than the others ([`Config::mass_support`]).
+//! - **What is not claimed.** After a reading that fits no rock, and while
+//!   a quite different mass is read on the same rows, the values concerned
+//!   are shown unsettled: the panel may already be another rock's.
 //!
 //! Resistance and instability change on the same rock (the beam goes on),
 //! so their votes fade and follow a value read three times running; mass
 //! and rows don't, theirs count every read.
+//!
+//! The thresholds count in clear reads ([`super::FULL_MARGIN`]) and were
+//! set on the hand-labelled 2026-12-09 recording, a second between its
+//! frames: no value settled wrong on it, nor from a start at any of its
+//! 443 labelled frames. A vote cannot do better than its reads: a misread
+//! that every frame repeats for longer than it takes to settle settles.
+//! Readings closer in time than that recording's are to be fed for their
+//! share ([`Tracker::feed_spaced`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -40,8 +52,16 @@ pub struct Config {
     /// taken for one of many.
     pub prior: f32,
     /// The weight a value's weakest digit needs to settle: more than one
-    /// sure read, since one frame cannot settle a look-alike.
+    /// clear read, since one frame cannot settle a look-alike.
     pub support: f32,
+    /// The same for the mass, which needs more. No rule of the panel
+    /// reaches it and it is the value misread most (5 % of the reads on
+    /// the 2026-12-09 recording, the others about 1 %), in runs: glare
+    /// made a 2800 read 2000 on five of seven frames running, four of them
+    /// with a clear margin, 2.9 clear reads together and 3.4 with the
+    /// next. A session that first met the rock there must not settle on
+    /// it: from 3.0 on none of that recording's 443 possible starts does.
+    pub mass_support: f32,
     /// What a read of resistance or instability is still worth one
     /// reading later.
     pub live_decay: f32,
@@ -50,6 +70,13 @@ pub struct Config {
     pub run: u32,
     /// The weight those reads need together: unsure ones don't make a run.
     pub run_weight: f32,
+    /// The weight of reads running on another value from which a settled
+    /// resistance or instability is no longer shown as settled: one clear
+    /// read. The value may just have changed (the beam), and until the run
+    /// is long enough to say so the old one is not what the panel shows.
+    /// Misreads of these two are nearly all doubted ones, which weigh
+    /// less.
+    pub run_doubt: f32,
     /// The share of a reading's percent digits that must differ from the
     /// rock's for it to be another rock. Misreads stay near a third at
     /// worst; two rocks share a digit in ten.
@@ -69,9 +96,11 @@ impl Default for Config {
             settle: 0.4,
             prior: 0.5,
             support: 1.5,
+            mass_support: 4.0,
             live_decay: 0.9,
             run: 3,
             run_weight: 2.0,
+            run_doubt: 0.5,
             far: 0.4,
             clear_after: 2,
             unsettle: 0.2,
@@ -119,6 +148,25 @@ pub struct RockView {
 }
 
 impl RockView {
+    /// Takes every value's `settled` back: for a frame that did not show
+    /// this rock (another's panel, or none), where nothing voted is to
+    /// stand as certain.
+    pub fn doubt(&mut self) {
+        fn off<T>(s: &mut Option<Settled<T>>) {
+            if let Some(s) = s {
+                s.settled = false;
+            }
+        }
+        off(&mut self.mass);
+        off(&mut self.resistance);
+        off(&mut self.instability);
+        for row in &mut self.rows {
+            off(&mut row.name);
+            off(&mut row.percent);
+            off(&mut row.quality);
+        }
+    }
+
     /// The voted values as a reading, sure where settled, to run
     /// [`check_scan`] or [`super::check_model`] on what many frames agree
     /// on instead of on one.
@@ -214,6 +262,8 @@ struct Vote {
     min: usize,
     /// Fades and follows runs: the value can change on the same rock.
     live: bool,
+    /// Settles on [`Config::mass_support`].
+    mass: bool,
     classes: Vec<Class>,
     total: f32,
     reads: u32,
@@ -226,6 +276,7 @@ impl Vote {
         Self {
             min,
             live,
+            mass: false,
             classes: Vec::new(),
             total: 0.0,
             reads: 0,
@@ -295,7 +346,12 @@ impl Vote {
             return None;
         }
         let (lead, own) = self.lead(top);
-        if lead / (self.total + cfg.prior) >= cfg.settle && own >= cfg.support {
+        let support = if self.mass {
+            cfg.mass_support
+        } else {
+            cfg.support
+        };
+        if lead / (self.total + cfg.prior) >= cfg.settle && own >= support {
             return self.settled.replace(top).map(|old| (old, top));
         }
         None
@@ -364,10 +420,12 @@ impl Vote {
     fn view(&self, cfg: &Config) -> Option<Settled<u32>> {
         let value = self.shown(cfg)?;
         let share = self.share(value, cfg);
+        let changing =
+            self.live && self.run.value != Some(value) && self.run.weight >= cfg.run_doubt;
         Some(Settled {
             value,
             confidence: share.clamp(0.0, 1.0),
-            settled: self.settled == Some(value) && share > 0.0,
+            settled: self.settled == Some(value) && share > 0.0 && !changing,
             reads: self.reads,
         })
     }
@@ -510,7 +568,10 @@ impl Rock {
             id,
             reads: 0,
             state: PanelState::Complete,
-            mass: Vote::new(1, false),
+            mass: Vote {
+                mass: true,
+                ..Vote::new(1, false)
+            },
             resistance: Vote::new(1, true),
             instability: Vote::new(3, true),
             ores: Vec::new(),
@@ -520,13 +581,14 @@ impl Rock {
         }
     }
 
-    fn add(&mut self, scan: &Scan, verdict: &ScanVerdict, cfg: &Config) -> Vec<Change> {
+    /// `share`: what this reading counts for, 0..=1 ([`Tracker::feed_spaced`]).
+    fn add(&mut self, scan: &Scan, verdict: &ScanVerdict, share: f32, cfg: &Config) -> Vec<Change> {
         let mut changes = Vec::new();
         self.reads += 1;
         self.state = verdict.state;
         let number = |vote: &mut Vote, read: &Option<Read<u32>>, scale: f32, field: Field| {
             let r = read.as_ref()?;
-            let (from, to) = vote.add(r.value, r.weight() * scale, cfg)?;
+            let (from, to) = vote.add(r.value, r.weight() * scale * share, cfg)?;
             Some(Change {
                 field,
                 from: Value::Number(from),
@@ -534,6 +596,13 @@ impl Rock {
             })
         };
         changes.extend(number(&mut self.mass, &scan.mass, 1.0, Field::Mass));
+        let list_of = |sum: Option<Mark>| {
+            if sum == Some(Mark::Contradicted) {
+                SUM_FAILS
+            } else {
+                1.0
+            }
+        };
         changes.extend(number(
             &mut self.resistance,
             &scan.resistance,
@@ -552,11 +621,7 @@ impl Rock {
             .iter()
             .find(|f| f.rule == Rule::RowSum)
             .map(|f| f.mark);
-        let list = if sum == Some(Mark::Contradicted) {
-            SUM_FAILS
-        } else {
-            1.0
-        };
+        let list = list_of(sum);
         let (mut ores, mut inert) = (0, false);
         for (i, row) in scan.rows.iter().enumerate() {
             let (vote, at) = if row.inert {
@@ -575,7 +640,7 @@ impl Rock {
                     Mark::Contradicted => p.weight() * SUM_FAILS,
                     Mark::Untested => p.weight(),
                 };
-                if let Some((from, to)) = vote.percent.add(p.value, w, cfg) {
+                if let Some((from, to)) = vote.percent.add(p.value, w * share, cfg) {
                     changes.push(Change {
                         field: Field::RowPercent(at),
                         from: Value::Number(from),
@@ -590,7 +655,9 @@ impl Rock {
                 Field::RowQuality(at),
             ));
             if let Some(name) = &row.name
-                && let Some((from, to)) = vote.name.add(&name.value, name.weight() * list, cfg)
+                && let Some((from, to)) =
+                    vote.name
+                        .add(&name.value, name.weight() * list * share, cfg)
             {
                 changes.push(Change {
                     field: Field::RowName(at),
@@ -599,11 +666,12 @@ impl Rock {
                 });
             }
         }
-        let w = if sum == Some(Mark::Confirmed) {
-            COUNT_HOLDS
-        } else {
-            1.0
-        };
+        let w = share
+            * if sum == Some(Mark::Confirmed) {
+                COUNT_HOLDS
+            } else {
+                1.0
+            };
         if self.ore_counts.len() <= ores {
             self.ore_counts.resize(ores + 1, 0.0);
         }
@@ -654,12 +722,18 @@ impl Rock {
     /// The same mass, quite another than the settled one, `run` times
     /// running: the rows match but the rock is not the one held.
     fn another_mass(&self, cfg: &Config) -> bool {
+        self.mass.run.count >= cfg.run
+            && self.mass.run.weight >= cfg.run_weight
+            && self.mass_differs()
+    }
+
+    /// Whether the mass now read running is quite another than the settled
+    /// one: two digits off, which a misread of the same text rarely is.
+    fn mass_differs(&self) -> bool {
         let (Some(settled), Some(run)) = (self.mass.settled, self.mass.run.value) else {
             return false;
         };
-        self.mass.run.count >= cfg.run
-            && self.mass.run.weight >= cfg.run_weight
-            && distance(&digits(settled, 1), &digits(run, 1)) >= 2
+        distance(&digits(settled, 1), &digits(run, 1)) >= 2
     }
 
     fn view(&self, cfg: &Config) -> RockView {
@@ -670,11 +744,21 @@ impl Rock {
         if self.inert_row() {
             rows.push(self.inert.view(true, cfg));
         }
+        let mut mass = self.mass.view(cfg);
+        // The same quite different mass twice running: likely another rock
+        // with the same rows, a reading short of being one. Its mass is
+        // not shown as certain meanwhile.
+        if let Some(m) = &mut mass
+            && self.mass.run.count >= 2
+            && self.mass_differs()
+        {
+            m.settled = false;
+        }
         RockView {
             id: self.id,
             reads: self.reads,
             state: self.state,
-            mass: self.mass.view(cfg),
+            mass,
             resistance: self.resistance.view(cfg),
             instability: self.instability.view(cfg),
             rows,
@@ -724,9 +808,9 @@ fn apart(a: &Rows, b: &Rows) -> f32 {
 
 /// Follows the scan panel from reading to reading. See the module docs.
 ///
-/// A frame without a panel is not fed: it says nothing about the rock, and
-/// how long a card outlives its panel is the consumer's call
-/// ([`Tracker::reset`]).
+/// A frame without a panel is not fed: it says nothing about the rock.
+/// How long a rock outlives its panel is the caller's call
+/// ([`Tracker::reset`]); [`crate::session`] makes it.
 #[derive(Debug, Clone, Default)]
 pub struct Tracker {
     cfg: Config,
@@ -749,9 +833,17 @@ impl Tracker {
         }
     }
 
-    /// The rock held, as voted so far.
+    /// The rock held, as voted so far. After a reading that fit neither
+    /// the rock nor the reading before it ([`Event::Unmatched`]) nothing
+    /// of it is `settled` until a reading fits again: one more like that
+    /// one and the rock is gone, so it must not stand as certain beside
+    /// another rock's panel.
     pub fn rock(&self) -> Option<RockView> {
-        self.rock.as_ref().map(|r| r.view(&self.cfg))
+        let mut view = self.rock.as_ref()?.view(&self.cfg);
+        if self.pending.is_some() {
+            view.doubt();
+        }
+        Some(view)
     }
 
     /// Forgets the rock (the consumer knows it is gone).
@@ -768,6 +860,20 @@ impl Tracker {
 
     /// Takes one reading of the panel.
     pub fn feed(&mut self, scan: &Scan) -> Step {
+        self.feed_spaced(scan, 1.0)
+    }
+
+    /// Takes one reading that counts for `share` (0..=1) of one: readings
+    /// a fraction of a second apart see the same glare and repeat the same
+    /// misread, so eight of them are not eight witnesses. The caller, who
+    /// knows the time between them, says how much of one each is. Which
+    /// rock it is does not wait: that goes by readings, not by weight.
+    pub fn feed_spaced(&mut self, scan: &Scan, share: f32) -> Step {
+        let share = if share.is_finite() {
+            share.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let verdict = check_scan(scan);
         let step = |event, changes, verdict| Step {
             event,
@@ -785,20 +891,24 @@ impl Tracker {
             return step(event, Vec::new(), verdict);
         }
         self.incomplete = 0;
-        let cfg = self.cfg.clone();
+        // a part of a reading fades the live votes by that part
+        let cfg = Config {
+            live_decay: self.cfg.live_decay.powf(share),
+            ..self.cfg.clone()
+        };
         let read = rows(scan);
         let held = self.rock.as_ref().map(|r| r.rows(&cfg));
         let Some(held) = held else {
             self.pending = None;
-            self.start().add(scan, &verdict, &cfg);
+            self.start().add(scan, &verdict, share, &cfg);
             return step(Event::NewRock, Vec::new(), verdict);
         };
         if apart(&read, &held) >= cfg.far {
             return match self.pending.take() {
                 Some((before, its)) if apart(&read, &rows(&before)) < cfg.far => {
                     let rock = self.start();
-                    rock.add(&before, &its, &cfg);
-                    rock.add(scan, &verdict, &cfg);
+                    rock.add(&before, &its, share, &cfg);
+                    rock.add(scan, &verdict, share, &cfg);
                     step(Event::NewRock, Vec::new(), verdict)
                 }
                 _ => {
@@ -809,14 +919,14 @@ impl Tracker {
         }
         self.pending = None;
         let rock = self.rock.as_mut().expect("held above");
-        let changes = rock.add(scan, &verdict, &cfg);
+        let changes = rock.add(scan, &verdict, share, &cfg);
         if rock.another_mass(&cfg) {
             let run = rock.mass.run.clone();
             let rock = self.start();
-            rock.add(scan, &verdict, &cfg);
+            rock.add(scan, &verdict, share, &cfg);
             // the run's earlier reads were of this rock too
             if let Some(v) = run.value {
-                let before = run.weight - scan.mass.as_ref().map_or(0.0, Read::weight);
+                let before = run.weight - share * scan.mass.as_ref().map_or(0.0, Read::weight);
                 rock.mass.add(v, before.max(0.0), &cfg);
             }
             return step(Event::NewRock, Vec::new(), verdict);
@@ -847,6 +957,7 @@ mod tests {
             mass: Some(Read::sure(mass)),
             resistance: Some(Read::sure(0)),
             instability: Some(Read::sure(instability)),
+            difficulty: Some(Read::sure("Easy".to_string())),
             rows,
             ..Scan::default()
         }
@@ -954,9 +1065,20 @@ mod tests {
 
     #[test]
     fn reads_weigh_their_margin() {
+        // a clear read counts in full from half the margin two shapes allow
+        assert_eq!(Read::unsure(0u32, 0.5).weight(), 0.5);
+        assert_eq!(
+            Read {
+                sure: true,
+                ..Read::unsure(0u32, 0.25)
+            }
+            .weight(),
+            0.5
+        );
+        assert_eq!(Read::sure(0u32).weight(), 1.0);
         // three doubted 2000 against two clear 2800
-        let doubted = Read::unsure(2000u32, 0.3).weight();
-        assert!((doubted - 0.15).abs() < 1e-6);
+        let doubted = Read::unsure(2000u32, 0.1).weight();
+        assert!((doubted - 0.1).abs() < 1e-6);
         let v = vote(&[
             (2000, doubted),
             (2000, doubted),
@@ -968,13 +1090,13 @@ mod tests {
         assert_eq!((s.value, s.settled), (2800, true));
         // doubted reads settle only in number
         assert!(
-            !vote(&[(2000, doubted); 9])
+            !vote(&[(2000, doubted); 13])
                 .view(&Config::default())
                 .unwrap()
                 .settled
         );
         assert!(
-            vote(&[(2000, doubted); 11])
+            vote(&[(2000, doubted); 17])
                 .view(&Config::default())
                 .unwrap()
                 .settled
@@ -982,18 +1104,45 @@ mod tests {
     }
 
     #[test]
-    fn the_same_rock_settles_and_reports_a_flip() {
+    fn two_wrong_reads_first_do_not_settle_the_mass() {
         let mut t = Tracker::new();
         // two confident wrong reads first (the playtest's 2000), then right
         assert_eq!(t.feed(&small(2000, 468)).event, Event::NewRock);
         let s = t.feed(&small(2000, 468));
         assert_eq!((s.event, s.changes.len()), (Event::Same, 0));
-        assert_eq!(t.rock().unwrap().mass.unwrap().value, 2000);
-        let mut flips = Vec::new();
+        // leading, and not settled: the mass takes more than the rows do
+        let rock = t.rock().unwrap();
+        let mass = rock.mass.unwrap();
+        assert_eq!((mass.value, mass.settled), (2000, false));
+        assert!(rock.rows[0].percent.as_ref().unwrap().settled);
         for _ in 0..6 {
             let s = t.feed(&small(2800, 468));
-            assert_eq!(s.event, Event::Same);
-            flips.extend(s.changes);
+            assert_eq!((s.event, s.changes.len()), (Event::Same, 0));
+        }
+        let rock = t.rock().unwrap();
+        assert_eq!((rock.id, rock.reads), (1, 8));
+        let mass = rock.mass.unwrap();
+        assert_eq!((mass.value, mass.settled), (2800, true));
+        assert_eq!(rock.instability.unwrap().value, 468);
+        assert_eq!(rock.rows.len(), 2);
+        assert_eq!(rock.rows[1].percent.as_ref().unwrap().value, 8242);
+    }
+
+    #[test]
+    fn a_settled_mass_that_was_wrong_flips_once() {
+        // four clear wrong reads do settle it; the right ones then take
+        // it over, and that is reported once
+        let mut t = Tracker::new();
+        for _ in 0..4 {
+            t.feed(&small(2000, 468));
+        }
+        assert!(t.rock().unwrap().mass.unwrap().settled);
+        let mut flips = Vec::new();
+        let mut shown = Vec::new();
+        for _ in 0..10 {
+            flips.extend(t.feed(&small(2800, 468)).changes);
+            let mass = t.rock().unwrap().mass.unwrap();
+            shown.push((mass.value, mass.settled));
         }
         assert_eq!(
             flips,
@@ -1003,12 +1152,12 @@ mod tests {
                 to: Value::Number(2800)
             }]
         );
-        let rock = t.rock().unwrap();
-        assert_eq!((rock.id, rock.reads), (1, 8));
-        assert_eq!(rock.mass.unwrap().value, 2800);
-        assert_eq!(rock.instability.unwrap().value, 468);
-        assert_eq!(rock.rows.len(), 2);
-        assert_eq!(rock.rows[1].percent.as_ref().unwrap().value, 8242);
+        // on the way: the old value while it nearly leads, then the new
+        // one unsettled, never the old one settled while it trails
+        assert_eq!(shown[0], (2000, true));
+        assert_eq!(shown[4], (2000, false));
+        assert_eq!(shown[6], (2800, false));
+        assert_eq!(shown[9], (2800, true));
     }
 
     #[test]
@@ -1046,6 +1195,45 @@ mod tests {
         assert_eq!((rock.id, rock.reads), (2, 2));
         assert_eq!(rock.mass.unwrap().value, 2800);
         assert_eq!(rock.rows.len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_settled_while_a_reading_fits_no_rock() {
+        let mut t = Tracker::new();
+        for _ in 0..5 {
+            t.feed(&big(11153));
+        }
+        assert!(t.rock().unwrap().mass.unwrap().settled);
+        assert_eq!(t.feed(&small(2800, 468)).event, Event::Unmatched);
+        let rock = t.rock().unwrap();
+        assert_eq!(rock.mass.as_ref().unwrap().value, 11153);
+        assert!(!rock.mass.unwrap().settled && !rock.instability.unwrap().settled);
+        assert!(rock.rows.iter().all(|r| {
+            !r.percent.as_ref().unwrap().settled && !r.name.as_ref().unwrap().settled
+        }));
+        // it was a garbled frame: the rock is as it was
+        assert_eq!(t.feed(&big(11153)).event, Event::Same);
+        assert!(t.rock().unwrap().mass.unwrap().settled);
+    }
+
+    #[test]
+    fn a_reading_can_count_for_a_part() {
+        // a quarter each: four make one reading's weight
+        let mut t = Tracker::new();
+        for _ in 0..8 {
+            t.feed_spaced(&big(11153), 0.25);
+        }
+        let rock = t.rock().unwrap();
+        assert_eq!(rock.reads, 8);
+        // 2.0 of weight: the rows are settled, the mass is not
+        assert!(rock.rows[0].percent.as_ref().unwrap().settled);
+        assert!(!rock.mass.unwrap().settled);
+        // which rock it is goes by readings all the same
+        assert_eq!(
+            t.feed_spaced(&small(2800, 468), 0.25).event,
+            Event::Unmatched
+        );
+        assert_eq!(t.feed_spaced(&small(2800, 468), 0.25).event, Event::NewRock);
     }
 
     #[test]
@@ -1142,10 +1330,16 @@ mod tests {
         }
         assert_eq!(t.feed(&lone(585)).event, Event::Same);
         assert_eq!(t.feed(&lone(585)).event, Event::Same);
+        // meanwhile the old mass is not shown as certain
+        assert!(!t.rock().unwrap().mass.unwrap().settled);
         assert_eq!(t.feed(&lone(585)).event, Event::NewRock);
         let rock = t.rock().unwrap();
         assert_eq!(rock.id, 2);
+        // the run's three reads are the new rock's: one more settles it
         let mass = rock.mass.unwrap();
+        assert_eq!((mass.value, mass.settled), (585, false));
+        t.feed(&lone(585));
+        let mass = t.rock().unwrap().mass.unwrap();
         assert_eq!((mass.value, mass.settled), (585, true));
         // a look-alike three times running is not: 2423 against 2428
         let mut t = Tracker::new();
@@ -1213,6 +1407,14 @@ mod tests {
         }
         assert!(at(1860).is_empty());
         assert!(at(1860).is_empty());
+        // on the way the old value stands, but not as certain
+        let now = t.rock().unwrap().instability.unwrap();
+        assert_eq!((now.value, now.settled), (1377, false));
+        let mut at = |instability: u32| {
+            let mut s = big(11153);
+            s.instability = Some(Read::sure(instability));
+            t.feed(&s).changes
+        };
         assert_eq!(
             at(1860),
             [Change {
@@ -1246,7 +1448,7 @@ mod tests {
     #[test]
     fn the_voted_rock_can_be_checked_as_a_reading() {
         let mut t = Tracker::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             t.feed(&big(11153));
         }
         let voted = t.rock().unwrap().scan();

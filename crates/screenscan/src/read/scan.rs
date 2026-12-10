@@ -39,8 +39,10 @@
 use std::collections::HashMap;
 
 use super::font::{Case, Font, Fonts, Look, Style};
-use super::glyph::{GlyphSet, Grammar, Line, Params, second_look};
-use super::image::{Channel, ClearParams, Features, Frame, Gray, InkParams, clear_view};
+use super::glyph::{GlyphSet, Grammar, Line, Params, Witness, decide};
+use super::image::{
+    Channel, ClearParams, Features, Frame, Gray, InkParams, clear_view, plain_view,
+};
 use super::register::{Labels, Registration, register};
 use super::words::{Fit, Hang, Vocabulary};
 use crate::Error;
@@ -178,8 +180,11 @@ pub struct Policy {
     /// difference drops the rock behind it; one alone is a worse witness
     /// than the ink.
     pub white_channels: usize,
-    /// A second look counts when its weakest glyph scores this: a view
-    /// that shows the text matches its glyphs well.
+    /// How the ink's whole range ([`plain_view`]) shows digits: the view
+    /// near-white text is read again on, since every channel clips on it.
+    pub plain_look: Look,
+    /// A view counts when its weakest digit scores this: a view that
+    /// shows the text matches its glyphs well.
     pub clear_floor: f32,
     /// How far a number's first pen (text set from the left) or last
     /// advance (from the right) may be from where the data's alignment
@@ -214,7 +219,8 @@ pub struct Policy {
     /// Empty band kept around where the data puts a text, px (x, y): what
     /// the registration and the layout may be off by.
     pub pad: [f32; 2],
-    /// A number is sure at this score and margin; a name at its own pair.
+    /// A number is sure at this score and margin, when two views of its
+    /// band read every digit alike; a name at its own pair.
     pub sure_digits: [f32; 2],
     pub sure_words: [f32; 2],
 }
@@ -238,6 +244,7 @@ impl Default for Policy {
             clear_phases: 3,
             clear: ClearParams::default(),
             white_channels: 2,
+            plain_look: Look::blurred(0.8),
             clear_floor: 0.6,
             pin_tol: 4.0,
             word_look: Look {
@@ -482,13 +489,14 @@ fn rounded(mut s: Style) -> Style {
     s
 }
 
-/// A field's templates: the digits as the ink shows them, and as a clear
-/// view does.
+/// A field's templates: the digits as the ink shows them, as a clear
+/// view does, and as the ink's whole range does.
 struct Digits {
     style: Style,
     chars: String,
-    first: GlyphSet,
+    first: [GlyphSet; 1],
     clear: [GlyphSet; 1],
+    plain: [GlyphSet; 1],
 }
 
 struct Words {
@@ -497,6 +505,17 @@ struct Words {
     /// no list with them).
     list: usize,
     vocabulary: Vocabulary,
+}
+
+/// A band as [`ScanReader::ink`] cuts it.
+struct Inked {
+    /// Text of any colour, 0..1.
+    ink: Gray,
+    /// What the ink is the upper part of: how far each pixel stands from
+    /// its background towards saturation, 0..1.
+    level: Gray,
+    /// The band's red, green and blue, 0..255.
+    rgb: [Gray; 3],
 }
 
 /// A number on the panel.
@@ -603,7 +622,8 @@ pub struct Trace {
     pub text: Option<String>,
     pub score: f32,
     pub margin: f32,
-    /// `1`: the first read; `c`: a second look at the clear view.
+    /// What was heard beside the ink: `c` a clear view of the colour
+    /// channels, `p` the ink's whole range, `1` nothing.
     pub by: char,
     /// Where it stands in the band: a number's pens' span, a name's
     /// rendering's left; and a number's baseline, a name's rendering's
@@ -716,12 +736,25 @@ impl<'a, 'h> Build<'a, 'h> {
                 self.digits.push(Digits {
                     style: set,
                     chars: chars.clone(),
-                    first: GlyphSet::render(font, &chars, &set, &p.digit_look, p.digit_phases),
+                    first: [GlyphSet::render(
+                        font,
+                        &chars,
+                        &set,
+                        &p.digit_look,
+                        p.digit_phases,
+                    )],
                     clear: [GlyphSet::render(
                         font,
                         &chars,
                         &set,
                         &p.clear_look,
+                        p.clear_phases,
+                    )],
+                    plain: [GlyphSet::render(
+                        font,
+                        &chars,
+                        &set,
+                        &p.plain_look,
                         p.clear_phases,
                     )],
                 });
@@ -1161,16 +1194,35 @@ impl<'h> ScanReader<'h> {
         }
     }
 
-    /// The band's ink, cut with the context its opening needs around it.
-    fn ink(&self, frame: &Frame, grid: &Grid, (w, h): (usize, usize)) -> Gray {
-        let m = self.policy.ink.open / 2;
+    /// The band's ink, cut with the context its opening needs around it,
+    /// on each colour channel against that channel's own background
+    /// ([`Features::ink_of`]): what shows white text over a bright sky.
+    fn ink(&self, frame: &Frame, grid: &Grid, (w, h): (usize, usize)) -> Inked {
+        let p = &self.policy.ink;
+        let m = p.open / 2;
         let around = (w + 2 * m, h + 2 * m);
-        let value = cut(frame, &grid.grown(m as f32), around, Channel::Brightest);
-        Features::ink(&value, &self.policy.ink).crop(m, m, w, h)
+        let wide = grid.grown(m as f32);
+        let rgb =
+            [Channel::Red, Channel::Green, Channel::Blue].map(|c| cut(frame, &wide, around, c));
+        // the whole way from the background to saturation; the ink is its
+        // upper part
+        let whole = InkParams {
+            lo: 0.0,
+            hi: 1.0,
+            ..*p
+        };
+        let level = Features::ink_of([&rgb[0], &rgb[1], &rgb[2]], &whole).crop(m, m, w, h);
+        Inked {
+            ink: level.ramp(p.lo, p.hi),
+            level,
+            rgb: rgb.map(|c| c.crop(m, m, w, h)),
+        }
     }
 
     /// The field's text: read on the ink under its grammars, then decided
-    /// again on a clear view of its colour channels where it has one.
+    /// by the ink and a second view of the band together
+    /// ([`decide`]): a clear view of its colour channels where it has
+    /// one, else the ink's whole range.
     fn number(
         &self,
         frame: &Frame,
@@ -1180,13 +1232,15 @@ impl<'h> ScanReader<'h> {
     ) -> Option<Read<String>> {
         let p = &self.policy;
         let (grid, size) = (Grid::of(reg, &f.on, f.band), f.size());
-        let ink = self.ink(frame, &grid, size);
+        let Inked { ink, level, rgb } = self.ink(frame, &grid, size);
         let sets = &self.digits[f.digits];
-        let first = Line::new(&ink, &sets.first, &f.chars, &p.glyph).read_any(&f.grammars);
+        let first = Line::new(&ink, &sets.first[0], &f.chars, &p.glyph).read_any(&f.grammars);
         let Some((gi, first)) = first else {
             note.none(grid, f);
             return None;
         };
+        // clutter beside the value is no digit of it
+        let (first, strangers) = first.trimmed(&f.grammars[gi], p.glyph.stranger);
         // where the text is, a pixel around: a neighbour's text is not
         // this text's colour
         let (x0, x1) = first.span();
@@ -1199,15 +1253,37 @@ impl<'h> ScanReader<'h> {
             },
             ..p.clear
         };
-        let [r, g, b] =
-            [Channel::Red, Channel::Green, Channel::Blue].map(|c| cut(frame, &grid, size, c));
-        // a view that shows the text matches its glyphs well; one that
-        // doesn't is no witness
-        let again = clear_view([&r, &g, &b], &ink, cols, &how)
-            .and_then(|view| second_look(&view, &first, &f.grammars[gi], &sets.clear, &p.glyph))
-            .filter(|r| r.score() >= p.clear_floor);
-        let by = if again.is_some() { 'c' } else { '1' };
-        let line = again.unwrap_or(first);
+        // the second view: other pixels' word where a channel is
+        // unclipped, else the same ink with its holes kept
+        let clear = clear_view([&rgb[0], &rgb[1], &rgb[2]], &ink, cols.clone(), &how);
+        let second = match &clear {
+            Some(view) => Some((view.clone(), &sets.clear[..], 'c')),
+            None => plain_view(&level, &ink, cols, &p.clear).map(|v| (v, &sets.plain[..], 'p')),
+        };
+        let mut witnesses = vec![Witness {
+            band: &ink,
+            sets: &sets.first[..],
+            shift: (0.0, 0.0),
+        }];
+        if let Some((band, sets, _)) = &second {
+            witnesses.push(Witness {
+                band,
+                sets,
+                shift: (0.0, 0.0),
+            });
+        }
+        let verdict = decide(&first, &f.grammars[gi], &witnesses, &p.glyph, p.clear_floor);
+        let by = match (&verdict, &second) {
+            (Some(v), Some((.., by))) if v.heard[1] => *by,
+            _ => '1',
+        };
+        // sure takes two views that read every glyph alike, and a line
+        // nothing was cut off
+        let agreed = strangers == 0
+            && verdict
+                .as_ref()
+                .is_some_and(|v| v.unanimous && v.heard.iter().all(|h| *h) && v.heard.len() > 1);
+        let line = verdict.map_or(first, |v| v.line);
         let (score, margin) = (line.score(), line.margin());
         let y = line.glyphs.first().map_or(0.0, |g| g.y);
         note.add(grid, f, Some(&line.text), score, margin, by, line.span(), y);
@@ -1218,7 +1294,7 @@ impl<'h> ScanReader<'h> {
             value: line.text,
             score,
             margin,
-            sure: score >= p.sure_digits[0] && margin >= p.sure_digits[1],
+            sure: agreed && score >= p.sure_digits[0] && margin >= p.sure_digits[1],
         })
     }
 
@@ -1236,7 +1312,7 @@ impl<'h> ScanReader<'h> {
         let p = &self.policy;
         let (grid, size) = (Grid::of(reg, &f.on, f.band), f.size());
         let ink = match f.open {
-            None => self.ink(frame, &grid, size),
+            None => self.ink(frame, &grid, size).ink,
             Some(open) => {
                 let [r, g, b] = [Channel::Red, Channel::Green, Channel::Blue]
                     .map(|c| cut(frame, &grid, size, c));
