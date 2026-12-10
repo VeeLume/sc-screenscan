@@ -34,9 +34,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sc_screenscan::read::arc::{Arc, BEND, Charge, SEED_ROW, Sections, Seed, TRACED};
 use sc_screenscan::read::font::{Font, Fonts};
 use sc_screenscan::read::gauge::{
-    Labels, Mode, Readout, ReadoutReader, ReadoutStyle, Search, readout_font,
+    Forms, Labels, Mode, Readout, ReadoutReader, ReadoutStyle, Search, readout_font,
 };
 use sc_screenscan::read::image::Frame;
+use sc_screenscan::read::register::texts_from;
+use sc_screenscan::read::scan::keys;
 use sc_screenscan::{Body, EyeFrom, Hud, Mining, TextStyle, View};
 use serde_json::{Value, json};
 
@@ -133,6 +135,7 @@ struct Placed {
 struct Setup {
     hud: Hud,
     font: Font,
+    forms: Forms,
     fov: f32,
     arc_reach: [f32; 2],
     readout_reach: [f32; 2],
@@ -154,6 +157,18 @@ impl Setup {
                 .map_or_else(|| r"C:\Games\StarCitizen\LIVE\Data.p4k".into(), PathBuf::from)
         });
         let fonts = Fonts::load_from(&p4k)?;
+        let texts = texts_from(&p4k, keys(&hud))?;
+        let bound = |m: Mining| {
+            hud.element(m)
+                .and_then(|e| e.bound.as_ref())
+                .ok_or_else(|| anyhow!("{m:?} has no bound text"))
+        };
+        let forms = Forms::from_data(
+            bound(Mining::LaserPercentage)?,
+            bound(Mining::ExtractionPercentage)?,
+            &texts,
+        )
+        .ok_or_else(|| anyhow!("the readout's values have no number form"))?;
         let font = readout_font(&fonts)
             .ok_or_else(|| anyhow!("no Audimat Mono in the font movie"))?
             .clone();
@@ -164,10 +179,14 @@ impl Setup {
         if let Some(out) = &a.out {
             std::fs::create_dir_all(out)?;
         }
-        println!("{} ({}), FOV {}", hud.ship, hud.build, a.fov);
+        println!(
+            "{} ({}), FOV {}, forms {forms:?}",
+            hud.ship, hud.build, a.fov
+        );
         Ok(Self {
             hud,
             font,
+            forms,
             fov: a.fov,
             arc_reach: two(&a.arc_reach)?,
             readout_reach: two(&a.readout_reach)?,
@@ -245,7 +264,7 @@ impl Setup {
             )
             .ok_or_else(|| anyhow!("the data decides no font size"))?,
         };
-        ReadoutReader::new(&self.font, &style, &Labels::default())
+        ReadoutReader::new(&self.font, &style, &Labels::default(), &self.forms)
             .ok_or_else(|| anyhow!("the face lacks the readout's characters"))
     }
 }
@@ -610,7 +629,7 @@ fn recording(setup: &mut Setup, dir: &Path, dump: &[String], baseline: Option<&P
         "the trace against locate's flat rect, min / median / max: dx {} px, dy {} px, height ratio {}",
         spread(&mut off_x),
         spread(&mut off_y),
-        spread(&mut off_h)
+        spread3(&mut off_h)
     );
     println!("{frames} arc frames, {read_n} with their arc traced");
     println!("mode by hand-labelled range -> read:      fracture  extraction  unknown");

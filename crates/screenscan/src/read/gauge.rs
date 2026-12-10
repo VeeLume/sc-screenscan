@@ -19,19 +19,21 @@
 //! both text elements' boxes, face, size and letter spacing
 //! (`Mining::LaserPercentage`, `LaserTitle`, `ExtractionPercentage`,
 //! `ExtractionTitle`; the two modes share one place): [`Search`] takes the
-//! boxes as the predicted place, [`ReadoutStyle::from_data`] the sizes. It
-//! has no number format for either value, so the two grammars here ("NN%"
-//! with 0..100, "N.NN") are this module's own; and where a text sits in
-//! its box is not in the data either, so the value's place against the
-//! label ([`PCT_FROM_LABEL`], [`RATE_FROM_LABEL`]) is measured. Both go
-//! when the data carries them.
+//! boxes as the predicted place, [`ReadoutStyle::from_data`] the sizes,
+//! [`Forms::from_data`] how each value is written (the throttle a whole
+//! number and `%`, the rate two decimals). What no record says is the
+//! values' range ([`THROTTLE_MAX`], [`RATE_WHOLE`]) and where a text sits
+//! in its box, so the value's place against the label
+//! ([`PCT_FROM_LABEL`], [`RATE_FROM_LABEL`]) is measured.
 //!
 //! Ported from Starlume's `mod-mining/src/hud/throttle.rs`.
+
+use std::collections::HashMap;
 
 use super::arc::Arc;
 use super::font::{Case, Font, Fonts, Style};
 use super::image::{Frame, Gray, Match, Scorer, Template, unit};
-use crate::spec::TextStyle;
+use crate::spec::{Bound, NumberFormat, TextStyle};
 
 /// The glow the readout's text is drawn with, px at any size (fitted on
 /// the 2026-10-17 recordings).
@@ -67,8 +69,11 @@ const PCT_SLACK: i64 = 6;
 /// recording), and how far around that it is looked for, px.
 pub const RATE_FROM_LABEL: (f32, f32) = (-0.186, -1.237);
 const RATE_SLACK: i64 = 5;
-/// The rate as the HUD writes it: the digits' places in this are read.
-const RATE_FORM: &str = "0.00";
+/// **Gap.** The highest throttle, percent: no record bounds it.
+pub const THROTTLE_MAX: u32 = 100;
+/// **Gap.** The rate's digits before the point: no record bounds it, and
+/// the recordings never show more than one.
+pub const RATE_WHOLE: usize = 1;
 /// A window is scored for a shape only when it holds this share of the
 /// shape's ink: on the usual dark background that leaves the text's own
 /// rows.
@@ -156,6 +161,98 @@ impl Default for Labels<'_> {
         Self {
             fracture: "LASER",
             extraction: "SCU/S",
+        }
+    }
+}
+
+/// How a readout's value is written: its decimals and the text after the
+/// number (with the space before it, where the data puts one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub places: usize,
+    pub suffix: String,
+}
+
+impl Form {
+    /// From an element's bound text ([`crate::Element::bound`]): its
+    /// number's decimals and the text joined after it, as `texts` spells
+    /// that key. `None` without a plain number, or for a suffix the texts
+    /// lack.
+    pub fn from_bound(bound: &Bound, texts: &HashMap<String, String>) -> Option<Self> {
+        let places = match bound.number()? {
+            NumberFormat::Decimal { places, .. } => *places as usize,
+            NumberFormat::Integer { .. } => 0,
+            _ => return None,
+        };
+        let suffix = match bound.suffix() {
+            None => String::new(),
+            Some(key) => {
+                let text = texts
+                    .get(key)
+                    .or_else(|| texts.get(key.trim_start_matches('@')))?;
+                let space = joined_with_space(bound).unwrap_or(false);
+                format!("{}{text}", if space { " " } else { "" })
+            }
+        };
+        Some(Self { places, suffix })
+    }
+
+    /// `v` written so.
+    fn write(&self, v: f32) -> String {
+        format!("{:.*}{}", self.places, v, self.suffix)
+    }
+}
+
+/// Whether the join holding the first number puts spaces between its
+/// parts.
+fn joined_with_space(b: &Bound) -> Option<bool> {
+    match b {
+        Bound::Join { parts, space } => {
+            match parts.iter().any(|p| matches!(p, Bound::Number { .. })) {
+                true => Some(*space),
+                false => parts.iter().find_map(joined_with_space),
+            }
+        }
+        Bound::Choice { options, .. } => options.iter().find_map(joined_with_space),
+        Bound::Case { input, .. } => joined_with_space(input),
+        _ => None,
+    }
+}
+
+/// How the throttle and the rate are written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forms {
+    pub throttle: Form,
+    pub rate: Form,
+}
+
+impl Forms {
+    /// From the bound texts of the two values (`Mining::LaserPercentage`,
+    /// `Mining::ExtractionPercentage`) and the install's texts.
+    pub fn from_data(
+        throttle: &Bound,
+        rate: &Bound,
+        texts: &HashMap<String, String>,
+    ) -> Option<Self> {
+        Some(Self {
+            throttle: Form::from_bound(throttle, texts)?,
+            rate: Form::from_bound(rate, texts)?,
+        })
+    }
+}
+
+impl Default for Forms {
+    /// As the 4.10 data writes them, in English: `57%` and `0.13`.
+    fn default() -> Self {
+        Self {
+            throttle: Form {
+                places: 0,
+                suffix: "%".into(),
+            },
+            rate: Form {
+                places: 2,
+                suffix: String::new(),
+            },
         }
     }
 }
@@ -422,16 +519,24 @@ pub struct ReadoutReader {
     cells: Vec<Cell>,
     cell_y: i64,
     rate_w: f32,
+    rate_places: usize,
 }
 
 impl ReadoutReader {
     /// Render the texts in `font` (the game's Audimat Mono:
-    /// [`readout_font`]). `None` when the face lacks them.
-    pub fn new(font: &Font, style: &ReadoutStyle, labels: &Labels) -> Option<Self> {
+    /// [`readout_font`]). `None` when the face lacks them, and for a
+    /// throttle with decimals or without a suffix to line it up on: each
+    /// of its values is a template of its own.
+    pub fn new(font: &Font, style: &ReadoutStyle, labels: &Labels, forms: &Forms) -> Option<Self> {
         let (value, label) = (style.value(), style.label());
-        let pct_g = render(font, "%", &value, style.blur);
-        let raw: Vec<Gray> = (0..=100)
-            .map(|v| render(font, &format!("{v}%"), &value, style.blur))
+        let throttle = &forms.throttle;
+        let anchor = throttle.suffix.trim_start();
+        if throttle.places > 0 || anchor.is_empty() {
+            return None;
+        }
+        let pct_g = render(font, anchor, &value, style.blur);
+        let raw: Vec<Gray> = (0..=THROTTLE_MAX)
+            .map(|v| render(font, &throttle.write(v as f32), &value, style.blur))
             .collect();
         let w = raw.iter().map(|t| t.w).max()?;
         let h = raw.iter().map(|t| t.h).max()?;
@@ -439,7 +544,7 @@ impl ReadoutReader {
             .iter()
             .map(|t| Unit::new(&pad_to(t, w, h)))
             .collect::<Option<Vec<_>>>()?;
-        let (cells, cell_y) = rate_cells(font, &value, style.blur);
+        let (cells, cell_y) = rate_cells(font, &value, style.blur, &forms.rate);
         let rate_w = cells
             .iter()
             .flat_map(|c| c.digits.iter().flatten().map(|t| c.x as f32 + t.w as f32))
@@ -460,6 +565,7 @@ impl ReadoutReader {
             cells,
             cell_y,
             rate_w,
+            rate_places: forms.rate.places,
         })
     }
 
@@ -540,7 +646,8 @@ impl ReadoutReader {
             rate.margin = rate.margin.min(s[0].0 - s[1].0);
         }
         // the digits' sum, rounded to the form's last place
-        rate.value = (rate.value * 100.0).round() / 100.0;
+        let k = 10f32.powi(self.rate_places as i32);
+        rate.value = (rate.value * k).round() / k;
         Some((rate, dx, dy))
     }
 
@@ -660,22 +767,28 @@ impl ReadoutReader {
     }
 }
 
-/// The rate's digit cells in `style`: for every digit, the form set with
-/// that digit in each digit's place on its line box, cut into the places'
+/// The rate's digit cells in `style`: for every digit, the rate written
+/// with that digit in each of its places ([`RATE_WHOLE`] before the point,
+/// the form's decimals after it) on its line box, cut into the places'
 /// cells. Returns the cells and the line box's first row they start on.
-fn rate_cells(font: &Font, style: &Style, blur: f32) -> (Vec<Cell>, i64) {
+fn rate_cells(font: &Font, style: &Style, blur: f32, form: &Form) -> (Vec<Cell>, i64) {
+    let number = match form.places {
+        0 => "0".repeat(RATE_WHOLE),
+        p => format!("{}.{}", "0".repeat(RATE_WHOLE), "0".repeat(p)),
+    };
     let lines: Vec<_> = (0..10u8)
         .map(|d| {
-            let text: String = RATE_FORM
+            let mut text: String = number
                 .chars()
                 .map(|c| if c.is_ascii_digit() { (b'0' + d) as char } else { c })
                 .collect();
+            text.push_str(&form.suffix);
             let l = font.layout(&text, style, (0.0, 0.0));
             (l.image.blur(blur), l.pens, l.origin)
         })
         .collect();
     // a digit the face lacks is skipped by the layout: fewer pens
-    let whole = RATE_FORM.chars().count();
+    let whole = number.chars().count() + form.suffix.chars().count();
     let Some((_, pens, origin)) = lines.iter().find(|l| l.1.len() == whole) else {
         return (Vec::new(), 0);
     };
@@ -696,13 +809,14 @@ fn rate_cells(font: &Font, style: &Style, blur: f32) -> (Vec<Cell>, i64) {
     if y1 <= y0 {
         return (Vec::new(), 0);
     }
-    let places: Vec<usize> = RATE_FORM
+    // the number's digits only: a suffix's are not read
+    let places: Vec<usize> = number
         .chars()
         .enumerate()
         .filter(|(_, c)| c.is_ascii_digit())
         .map(|(i, _)| i)
         .collect();
-    let point = RATE_FORM.find('.').unwrap_or(RATE_FORM.len());
+    let point = number.find('.').unwrap_or(number.len());
     let cells = places
         .iter()
         .map(|&i| {
@@ -788,7 +902,8 @@ mod tests {
         let mut img = drawn(0.5, (0, 0));
         let font = toy::font();
         let style = style(arc.scale());
-        let reader = ReadoutReader::new(&font, &style, &LABELS).expect("rendered");
+        let reader =
+            ReadoutReader::new(&font, &style, &LABELS, &Forms::default()).expect("rendered");
         let at = label_at(&style, off);
         paint(&mut img, &render(&font, label, &style.label(), style.blur), at.0, at.1);
         let px = style.value_px;
@@ -906,6 +1021,7 @@ mod tests {
             letter_spacing: 1.75,
             kerning: false,
             auto_size: [false, false],
+            color: None,
         };
         let s = ReadoutStyle::from_data(&text(31.5), &text(22.75), 0.9).unwrap();
         assert!((s.value_px - 28.35).abs() < 1e-3 && (s.label_spacing - 1.575).abs() < 1e-3);
@@ -914,6 +1030,47 @@ mod tests {
             ..text(1.0)
         };
         assert!(ReadoutStyle::from_data(&none, &text(22.75), 0.9).is_none());
+    }
+
+    #[test]
+    fn forms_come_from_the_bound_texts() {
+        use crate::spec::Value;
+        let number = |places| Bound::Number {
+            format: NumberFormat::Decimal {
+                places,
+                min_digits: 0,
+                trailing_zeros: true,
+                separators: false,
+            },
+            variable: None,
+            value: Value::Unknown,
+        };
+        let texts: HashMap<String, String> = [("@ea_ui_SymbolPercentage".into(), "%".into())].into();
+        let throttle = Bound::Join {
+            parts: vec![number(0), Bound::Key("@ea_ui_SymbolPercentage".into())],
+            space: false,
+        };
+        let forms = Forms::from_data(&throttle, &number(2), &texts).expect("both forms");
+        assert_eq!(forms, Forms::default());
+        assert_eq!(forms.throttle.write(57.0), "57%");
+        assert_eq!(forms.rate.write(0.13), "0.13");
+        // spaced, and a suffix the install has no text for
+        let spaced = Bound::Join {
+            parts: vec![number(0), Bound::Key("@ea_ui_SymbolPercentage".into())],
+            space: true,
+        };
+        assert_eq!(Form::from_bound(&spaced, &texts).unwrap().suffix, " %");
+        assert_eq!(Form::from_bound(&throttle, &HashMap::new()), None);
+        // a throttle written with decimals has no reader
+        let font = toy::font();
+        let decimals = Forms {
+            throttle: Form {
+                places: 1,
+                suffix: "%".into(),
+            },
+            ..Forms::default()
+        };
+        assert!(ReadoutReader::new(&font, &style(1.0), &LABELS, &decimals).is_none());
     }
 
     #[test]

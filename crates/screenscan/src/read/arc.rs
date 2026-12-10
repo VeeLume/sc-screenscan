@@ -19,12 +19,14 @@
 //! bottom end: the game's own measure.
 //!
 //! **What the locate layer gives, and what it cannot yet.** The data has
-//! the gauge's track as a flat rect (`Mining::ChargeArc`): the game bends
-//! it at draw time and the bend is not in the data. [`Arc::find`] therefore
-//! takes that rect only as a seed (which rows, about which columns, about
-//! how tall) and traces the curve from pixels; [`BEND`] is the measured
-//! place of the curve against the flat rect. When the data carries the
-//! bend, the trace can go and the curve be projected.
+//! the gauge's track as a flat rect (`Mining::ChargeArc`) that the game
+//! bends at draw time, and how much ([`Element::curve`](crate::Element):
+//! through 0.26 of a full circle), but not which way it bends or about which
+//! point. [`Arc::find`] therefore takes that rect only as a seed (which
+//! rows, about which columns, about how tall) and traces the curve from
+//! pixels; [`BEND`] is the measured place of the curve against the flat
+//! rect, [`TRACED`] its measured height. When the data says where the
+//! bend sits, the trace can go and the curve be projected.
 //!
 //! Ported from Starlume's `mod-mining/src/hud/arc.rs`.
 
@@ -44,7 +46,12 @@ pub const REF_HEIGHT: f32 = 557.0;
 /// the data lacks.
 pub const BEND: [f32; 2] = [0.015, 0.092];
 /// The traced separator's height over the flat rect's (the median of the
-/// same traces): bent, the track is shorter on screen than flat.
+/// same traces): bent, the track is shorter on screen than flat. The
+/// data's bend predicts a chord of 0.892 ([`Curve::chord`](crate::Curve::chord)
+/// of 0.26), but the traces' median is 0.879, and texts sized by 0.892
+/// read worse (the mode named on 780 of 836 fracture frames against 813):
+/// the separator is not the bent track's whole length, or the projection
+/// is off by as much.
 pub const TRACED: f32 = 0.88;
 /// The row a trace starts on, in fractions of the rect's height below the
 /// curve's top: inside the overcharge zone, where no marker crosses the

@@ -20,19 +20,20 @@ use sc_holotable::install::discover_primary;
 use sc_holotable::items::Items;
 use sc_holotable::manufacturers::Manufacturers;
 use sc_holotable::ui::{
-    Camera, Canvases, FontStyles, Placement, Rect, Surface, TextFields, TextSource, WidgetKind,
+    Camera, Canvases, FontStyles, Placement, Rect, Styles, Surface, TextFields, TextSource,
+    WidgetKind,
 };
 use sc_holotable::vehicles::{
-    Displays, GeometryPaths, HullGeometry, Pilot, PortContainers, Vehicles,
+    Displays, FovLimits, GeometryPaths, HullGeometry, Pilot, PortContainers, Vehicles,
 };
-use sc_holotable::visuals::Visuals;
+use sc_holotable::visuals::{FovMode, Visuals};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-use crate::spec::{self, Bound, ElementId, Repeat, TextStyle};
+use crate::spec::{self, Bound, ColorSwitch, Curve, ElementId, Repeat, TextStyle};
 
 /// Bumped when a cooked [`Hud`] gains something or its values change.
-const COOK: u32 = 6;
+const COOK: u32 = 7;
 
 /// The side of the card-pixel square [`Hud::locate`] measures the local
 /// screen scale with.
@@ -60,6 +61,12 @@ pub struct Hud {
     pub cards: Vec<Card>,
     /// The ship's seats: the view looks along the seat the player sits in.
     pub seats: Vec<Seat>,
+    /// The lowest and highest vertical FOV the game renders, degrees;
+    /// `None` when the build lacks them.
+    pub fov_limits: Option<[f32; 2]>,
+    /// The ship's brand style: each colour role (`Bright`, `Critical`,
+    /// ...) and its `[r, g, b, a]`, for a [`spec::Color::Role`].
+    pub palette: Vec<(String, [u8; 4])>,
 }
 
 /// A seat and the frame its occupant looks along.
@@ -74,6 +81,18 @@ pub struct Seat {
     /// Where a seated player's eye is, per body: `HeadCam` in the seat's
     /// idle, before the FOV's pull ([`Seat::eye`]).
     pub eyes: Vec<SeatEye>,
+    /// What the seat asks of the player's FOV; `None`: nothing.
+    pub fov: Option<SeatFov>,
+}
+
+/// A seat's request for the vertical FOV the player is rendered at,
+/// degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum SeatFov {
+    /// The larger of this and the player's own (every pilot seat: 60).
+    IfBigger(f32),
+    /// A request whose rule is not known (no seat makes one in 4.10).
+    Other(f32),
 }
 
 /// A body's eye in a seat, ship frame.
@@ -168,6 +187,11 @@ pub struct Element {
     pub scale: [f32; 2],
     /// How a list repeats it, for a part of a list's row.
     pub repeat: Option<Repeat>,
+    /// How it is drawn bent, where it is: [`Element::place`] is flat.
+    pub curve: Option<Curve>,
+    /// The colour a binding draws it in at runtime (a text's colour), where
+    /// one does.
+    pub fill: Option<ColorSwitch>,
 }
 
 impl Element {
@@ -358,6 +382,32 @@ impl<'a> IntoIterator for Located<'a> {
     }
 }
 
+/// The player's settings that decide the view, as the game last saved
+/// them in the install's profile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Player {
+    /// The vertical FOV set on the slider, degrees: a seat may render more
+    /// ([`Hud::rendered_fov`]).
+    pub fov: Option<f32>,
+    /// The render size, px.
+    pub size: Option<[u32; 2]>,
+}
+
+impl Player {
+    /// From the primary install's profile.
+    pub fn read() -> Result<Self, Error> {
+        let game = |what: &str, e: &dyn std::fmt::Display| Error::GameData(format!("{what}: {e}"));
+        let install = discover_primary().map_err(|e| game("finding the install", &e))?;
+        let p = install
+            .profile()
+            .map_err(|e| game("reading the profile", &e))?;
+        Ok(Self {
+            fov: p.fov,
+            size: p.width.zip(p.height).map(|(w, h)| [w, h]),
+        })
+    }
+}
+
 /// Screen pixels, top-left origin.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScreenRect {
@@ -374,6 +424,37 @@ impl Hud {
             Some(p) => self.seats.iter().find(|s| s.port == p),
             None => self.seats.iter().find(|s| s.is_pilot()),
         }
+    }
+
+    /// The vertical FOV the game renders a player who set `player` degrees
+    /// at, seated in `seat` (`None`: the pilot seat): the larger of theirs
+    /// and the seat's request, within the build's limits. `None` when the
+    /// limits are unknown or the seat's request follows a rule not known.
+    pub fn rendered_fov(&self, player: f32, seat: Option<&str>) -> Option<f32> {
+        let [lo, hi] = self.fov_limits?;
+        let wanted = match self.seat(seat).and_then(|s| s.fov) {
+            None => player,
+            Some(SeatFov::IfBigger(f)) => player.max(f),
+            Some(SeatFov::Other(_)) => return None,
+        };
+        Some(wanted.clamp(lo, hi))
+    }
+
+    /// The FOV the game renders the player of the primary install at in
+    /// `seat`, from their saved settings ([`Player::read`]).
+    ///
+    /// Not yet what [`Hud::locate`] places the Golem's HUD right with: at
+    /// the install's 63.09 the labelled screenshots and the 2026-12-09
+    /// recording register at a median scale of 0.966 and 0.963 (the HUD
+    /// drawn 3.5 % smaller than placed), at 65 at 1.000 and 0.997, and
+    /// the scan panel reads worse. Callers still pass their own FOV.
+    pub fn player_fov(&self, seat: Option<&str>) -> Result<f32, Error> {
+        let player = Player::read()?;
+        let fov = player
+            .fov
+            .ok_or_else(|| Error::GameData("the profile sets no FOV".into()))?;
+        self.rendered_fov(fov, seat)
+            .ok_or_else(|| Error::GameData("no FOV rule for this seat in this build".into()))
     }
 
     /// The camera position `view` puts in its seat; `None` when the seat
@@ -493,6 +574,7 @@ impl Hud {
         let displays = Displays::build(&datacore);
         let fonts = FontStyles::build(datacore.records());
         let fields = TextFields::build(datacore.records());
+        let styles = Styles::build(datacore.records());
         let faces = assets
             .read(FontConfig::PATH)
             .and_then(|b| FontConfig::parse(&b))
@@ -506,6 +588,14 @@ impl Hud {
         let brand = vehicle
             .manufacturer
             .and_then(|m| Manufacturers::build(datacore.records()).get(&m)?.ui_style);
+        let palette = brand
+            .and_then(|b| styles.get(&b))
+            .map(|s| {
+                s.colors()
+                    .map(|(role, c)| (format!("{role:?}"), [c.r, c.g, c.b, c.a]))
+                    .collect()
+            })
+            .unwrap_or_default();
         let hull = HullGeometry::read(
             &assets,
             vehicle,
@@ -599,6 +689,8 @@ impl Hud {
                                 place,
                                 scale: l.scale,
                                 repeat,
+                                curve: w.curve.as_ref().map(spec::curve),
+                                fill: w.fill.as_ref().and_then(spec::color_switch),
                             });
                         }
                     }
@@ -638,10 +730,19 @@ impl Hud {
                         })
                     })
                     .collect();
+                let fov = visuals
+                    .get(&p.item)
+                    .and_then(|v| v.seat.as_ref()?.fov.as_ref())
+                    .and_then(|r| match r.mode {
+                        FovMode::None => None,
+                        FovMode::ApplyIfBigger => Some(SeatFov::IfBigger(r.fov)),
+                        _ => Some(SeatFov::Other(r.fov)),
+                    });
                 Some(Seat {
                     port: p.path.clone(),
                     frame,
                     eyes,
+                    fov,
                 })
             })
             .collect();
@@ -651,6 +752,8 @@ impl Hud {
             font_movie: FontConfig::MOVIE_PATH.to_string(),
             cards,
             seats,
+            fov_limits: FovLimits::build(&datacore).map(|l| l.vertical),
+            palette,
         };
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(cache)?;
@@ -683,10 +786,13 @@ mod tests {
                 letter_spacing: 0.0,
                 kerning: false,
                 auto_size: [true, false],
+                color: None,
             }),
             place,
             scale: [1.0, 1.0],
             repeat,
+            curve: None,
+            fill: None,
         }
     }
 
@@ -728,7 +834,10 @@ mod tests {
                     [0.0, 0.0, 1.0, 0.0],
                 ],
                 eyes: Vec::new(),
+                fov: Some(SeatFov::IfBigger(60.0)),
             }],
+            fov_limits: Some([54.0, 84.0]),
+            palette: Vec::new(),
         }
     }
 
@@ -780,6 +889,21 @@ mod tests {
             assert!((line.w - 40.0).abs() < 0.01 && (line.x - 510.0).abs() < 0.01);
             assert!((line.h - 15.0).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn the_fov_is_the_larger_of_the_players_and_the_seats_within_the_limits() {
+        let mut hud = hud();
+        assert_eq!(hud.rendered_fov(63.09, None), Some(63.09));
+        assert_eq!(hud.rendered_fov(55.0, None), Some(60.0));
+        assert_eq!(hud.rendered_fov(95.0, None), Some(84.0));
+        hud.seats[0].fov = None;
+        assert_eq!(hud.rendered_fov(50.0, None), Some(54.0));
+        hud.seats[0].fov = Some(SeatFov::Other(70.0));
+        assert_eq!(hud.rendered_fov(63.0, None), None);
+        hud.fov_limits = None;
+        hud.seats[0].fov = None;
+        assert_eq!(hud.rendered_fov(63.0, None), None);
     }
 
     #[test]

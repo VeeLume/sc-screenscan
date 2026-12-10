@@ -277,7 +277,12 @@ struct Domain {
     /// The one value with a digit more (`100` percent, quality `1000`).
     top: Option<u32>,
     /// Whether the text is near white (the values) or coloured (the rows'
-    /// orange): which clear view it is read again on.
+    /// orange): which clear view it is read again on. The data now names
+    /// the colours ([`TextStyle::color`], [`Element::fill`](crate::Element)):
+    /// `Bright` for the mass, the style's `Base` for the rows' share and
+    /// quality, and for resistance and instability a switch that turns
+    /// them green or `Critical` red while the laser modifies them. Not
+    /// read from there yet.
     white: bool,
 }
 
@@ -315,7 +320,7 @@ pub fn keys(hud: &Hud) -> Vec<&str> {
     fn of<'a>(b: &'a Bound, out: &mut Vec<&'a str>) {
         match b {
             Bound::Key(k) => out.push(k),
-            Bound::Join { parts, .. } | Bound::Choice(parts) => {
+            Bound::Join { parts, .. } | Bound::Choice { options: parts, .. } => {
                 parts.iter().for_each(|p| of(p, out))
             }
             Bound::Case { input, .. } => of(input, out),
@@ -360,7 +365,7 @@ fn shapes(b: &Bound) -> Vec<(usize, Option<&str>)> {
                 .map(|(d, s)| (d, s.or(suffix)))
                 .collect()
         }
-        Bound::Choice(options) => options.iter().flat_map(shapes).collect(),
+        Bound::Choice { options, .. } => options.iter().flat_map(shapes).collect(),
         Bound::Case { input, .. } => shapes(input),
         _ => Vec::new(),
     }

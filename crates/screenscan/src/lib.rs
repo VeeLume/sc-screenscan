@@ -19,10 +19,12 @@ pub mod session;
 pub mod spec;
 
 pub use locate::{
-    Body, Card, Element, EyeFrom, Hud, Located, OnScreen, Place, ScreenRect, Seat, SeatEye, View,
+    Body, Card, Element, EyeFrom, Hud, Located, OnScreen, Place, Player, ScreenRect, Seat, SeatEye,
+    SeatFov, View,
 };
 pub use spec::{
-    Bound, Case, ElementId, HAlign, Mining, NumberFormat, Repeat, TextStyle, VAlign,
+    Bound, Case, Color, ColorSwitch, Curve, CurveAxis, ElementId, HAlign, Mining, NumberFormat,
+    Repeat, TextStyle, VAlign, Value,
 };
 
 #[derive(Debug, thiserror::Error)]

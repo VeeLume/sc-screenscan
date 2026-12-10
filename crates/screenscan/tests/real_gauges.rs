@@ -27,9 +27,11 @@ use std::process::{Command, Stdio};
 use sc_screenscan::read::arc::{Arc, Charge, Sections, Seed};
 use sc_screenscan::read::font::{Font, Fonts};
 use sc_screenscan::read::gauge::{
-    Labels, Mode, Readout, ReadoutReader, ReadoutStyle, Search, readout_font,
+    Forms, Labels, Mode, Readout, ReadoutReader, ReadoutStyle, Search, readout_font,
 };
 use sc_screenscan::read::image::Frame;
+use sc_screenscan::read::register::texts_from;
+use sc_screenscan::read::scan::keys;
 use sc_screenscan::{Body, EyeFrom, Hud, Mining, TextStyle, View};
 use serde_json::Value;
 
@@ -48,6 +50,7 @@ struct Placed {
     value_style: TextStyle,
     label_style: TextStyle,
     font: Font,
+    forms: Forms,
 }
 
 fn env(key: &str) -> PathBuf {
@@ -63,8 +66,8 @@ fn placed() -> Placed {
         },
         PathBuf::from,
     );
-    let fov = std::env::var("SCREENSCAN_FOV").map_or(65.0, |v| v.parse().expect("a FOV"));
     let hud = Hud::cook("DRAK_Golem", &cache).expect("the Golem's HUD");
+    let fov = std::env::var("SCREENSCAN_FOV").map_or(65.0, |v| v.parse().expect("a FOV"));
     let view = View {
         eye: EyeFrom::Body(Body::Female),
         seat: None,
@@ -78,7 +81,22 @@ fn placed() -> Placed {
         [r.x, r.y, r.w, r.h]
     };
     let style = |m: Mining| find(m).element.text.clone().expect("a text style");
-    let fonts = Fonts::load_from(&env("SCREENSCAN_P4K")).expect("the font movie");
+    let p4k = env("SCREENSCAN_P4K");
+    let fonts = Fonts::load_from(&p4k).expect("the font movie");
+    let texts = texts_from(&p4k, keys(&hud)).expect("the install's texts");
+    let bound = |m: Mining| {
+        find(m)
+            .element
+            .bound
+            .clone()
+            .unwrap_or_else(|| panic!("{m:?}: no bound text"))
+    };
+    let forms = Forms::from_data(
+        &bound(Mining::LaserPercentage),
+        &bound(Mining::ExtractionPercentage),
+        &texts,
+    )
+    .expect("the readout's number forms");
     Placed {
         arc: rect(Mining::ChargeArc),
         label: rect(Mining::LaserTitle),
@@ -86,6 +104,7 @@ fn placed() -> Placed {
         value_style: style(Mining::LaserPercentage),
         label_style: style(Mining::LaserTitle),
         font: readout_font(&fonts).expect("Audimat Mono").clone(),
+        forms,
     }
 }
 
@@ -94,7 +113,7 @@ impl Placed {
         let scale = arc.card_scale(self.arc_card);
         let style = ReadoutStyle::from_data(&self.value_style, &self.label_style, scale)
             .expect("font sizes in the data");
-        ReadoutReader::new(&self.font, &style, &Labels::default()).expect("rendered")
+        ReadoutReader::new(&self.font, &style, &Labels::default(), &self.forms).expect("rendered")
     }
 
     /// One frame's reading; `origin` is the frame's place on the screen
