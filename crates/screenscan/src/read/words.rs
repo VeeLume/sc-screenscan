@@ -48,6 +48,8 @@ pub struct Vocabulary {
     /// How alike two words look, row-major: the NCC of their first
     /// renderings at the alignment that suits them best.
     alike: Vec<f32>,
+    /// The empty px a rendering has around its ink (the look's margin).
+    pad: usize,
 }
 
 /// How alike renderings `a` and `b` are: `b` drawn on an empty copy of
@@ -69,6 +71,18 @@ fn likeness(a: &Gray, b: &Gray) -> f32 {
         .filter_map(|x| whole.best(&canvas, b, x - 2..x + 3, 0..i64::MAX))
         .map(|m| m.0)
         .fold(0.0, f32::max)
+}
+
+/// Where the layout hangs a word in a band: the share `share` of its
+/// width is left of column `x` (0: set from the left, 1: from the right,
+/// 0.5: centred), give or take `tol` px. A reader that knows this looks
+/// for each word only there: fewer places to be wrong at, and a fraction
+/// of the sliding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hang {
+    pub x: f32,
+    pub share: f32,
+    pub tol: f32,
 }
 
 /// A band's best candidate.
@@ -140,7 +154,7 @@ impl Vocabulary {
                 }
             }
         }
-        Self { words, alike }
+        Self { words, alike, pad }
     }
 
     pub fn len(&self) -> usize {
@@ -159,7 +173,7 @@ impl Vocabulary {
     /// Every word's best score on `band` and where (score 0 at (0, 0) for
     /// a word that can't match), in the vocabulary's order.
     pub fn scores(&self, band: &Gray, fit: Fit) -> Vec<(f32, usize, usize)> {
-        self.scores_of(band, fit, |_| true)
+        self.scores_of(band, fit, |_| true, None)
     }
 
     /// [`Vocabulary::scores`] for the words `keep` accepts; the others
@@ -169,6 +183,7 @@ impl Vocabulary {
         band: &Gray,
         fit: Fit,
         keep: impl Fn(usize) -> bool,
+        hang: Option<&Hang>,
     ) -> Vec<(f32, usize, usize)> {
         let scorer = Scorer::new(band);
         let whole = Whole::new(band, scorer.stats());
@@ -182,7 +197,17 @@ impl Vocabulary {
                     x as i64 - NEAR.0..x as i64 + NEAR.0 + 1,
                     y as i64 - NEAR.1..y as i64 + NEAR.1 + 1,
                 ),
-                None => (0..i64::MAX, 0..i64::MAX),
+                None => match hang {
+                    Some(h) => {
+                        // the ink hangs there; the rendering starts its
+                        // margin before
+                        let pad = self.pad as f32;
+                        let left = h.x - h.share * (img.w as f32 - 2.0 * pad) - pad;
+                        let xs = (left - h.tol).floor() as i64..(left + h.tol).ceil() as i64 + 1;
+                        (xs, 0..i64::MAX)
+                    }
+                    None => (0..i64::MAX, 0..i64::MAX),
+                },
             };
             match fit {
                 Fit::Window => {
@@ -221,8 +246,24 @@ impl Vocabulary {
     /// The best word for `band` among those `keep` accepts; `None` when
     /// none is kept.
     pub fn best_of(&self, band: &Gray, fit: Fit, keep: impl Fn(usize) -> bool) -> Option<WordMatch> {
+        self.ranked(band, fit, keep, None)
+    }
+
+    /// [`Vocabulary::best`] where the layout says how a word hangs in the
+    /// band: each word is looked for only where `hang` puts it.
+    pub fn best_hung(&self, band: &Gray, fit: Fit, hang: &Hang) -> Option<WordMatch> {
+        self.ranked(band, fit, |_| true, Some(hang))
+    }
+
+    fn ranked(
+        &self,
+        band: &Gray,
+        fit: Fit,
+        keep: impl Fn(usize) -> bool,
+        hang: Option<&Hang>,
+    ) -> Option<WordMatch> {
         let mut ranked: Vec<(usize, (f32, usize, usize))> = self
-            .scores_of(band, fit, &keep)
+            .scores_of(band, fit, &keep, hang)
             .into_iter()
             .enumerate()
             .filter(|(i, _)| keep(*i))

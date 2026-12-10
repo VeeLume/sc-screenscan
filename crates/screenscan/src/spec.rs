@@ -21,6 +21,9 @@ pub struct TextStyle {
     /// The font size (em). `None`: the data does not decide it.
     pub px: Option<f32>,
     pub case: Case,
+    /// Where the text sits in the element's rect. For an auto-sized text
+    /// that is the side its box grows from (its pivot), not the alignment
+    /// the widget names: the game does not draw by that one.
     pub h_align: HAlign,
     pub v_align: VAlign,
     /// Extra space between letters.
@@ -28,7 +31,8 @@ pub struct TextStyle {
     /// Whether pair kerning is applied.
     pub kerning: bool,
     /// Whether the box grows with the text, horizontally and vertically:
-    /// where it does, the element's rect is not the text's extent.
+    /// where it does, the element's rect is the box it was designed in,
+    /// not the text's extent, and the text sits in it by the alignment.
     pub auto_size: [bool; 2],
 }
 

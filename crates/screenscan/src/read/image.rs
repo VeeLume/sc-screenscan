@@ -380,6 +380,46 @@ impl<'a> Frame<'a> {
         }
         Gray { w, h, v }
     }
+
+    /// A `w` x `h` grid of samples (bilinear), the first at screen
+    /// `origin`, each next one `right` further along a row and `down`
+    /// further from row to row: for a grid seen at an angle, whose two
+    /// axes a [`Pose`]'s one scale and tilt don't describe. Outside the
+    /// frame is 0.
+    pub fn patch_along(
+        &self,
+        origin: [f32; 2],
+        right: [f32; 2],
+        down: [f32; 2],
+        (w, h): (usize, usize),
+        channel: Channel,
+    ) -> Gray {
+        let (xm, ym) = ((self.width - 1) as f32, (self.height - 1) as f32);
+        let mut v = Vec::with_capacity(w * h);
+        for py in 0..h {
+            let (mut sx, mut sy) = (
+                origin[0] + py as f32 * down[0],
+                origin[1] + py as f32 * down[1],
+            );
+            for _ in 0..w {
+                v.push(if sx >= 0.0 && sy >= 0.0 && sx <= xm && sy <= ym {
+                    let x0 = (sx as usize).min(self.width.saturating_sub(2));
+                    let y0 = (sy as usize).min(self.height.saturating_sub(2));
+                    let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
+                    let (tx, ty) = (sx - x0 as f32, sy - y0 as f32);
+                    self.value_of(x0, y0, channel) * (1.0 - tx) * (1.0 - ty)
+                        + self.value_of(x1, y0, channel) * tx * (1.0 - ty)
+                        + self.value_of(x0, y1, channel) * (1.0 - tx) * ty
+                        + self.value_of(x1, y1, channel) * tx * ty
+                } else {
+                    0.0
+                });
+                sx += right[0];
+                sy += right[1];
+            }
+        }
+        Gray { w, h, v }
+    }
 }
 
 /// How the feature maps are cut from the brightest channel (0..255).
@@ -426,22 +466,25 @@ pub struct Features {
 impl Features {
     /// From a patch of the brightest channel ([`Frame::patch`]).
     pub fn of(value: &Gray, p: &InkParams) -> Self {
-        let ink = if p.open == 0 {
-            value.ramp(p.lo, p.hi)
-        } else {
-            let bg = value.min_filter(p.open).max_filter(p.open);
-            let mut ink = value.clone();
-            for (v, b) in ink.v.iter_mut().zip(&bg.v) {
-                // little room above a near-saturated background: no ink
-                let rel = (*v - b) / (255.0 - b).max(48.0);
-                *v = ((rel - p.lo) / (p.hi - p.lo)).clamp(0.0, 1.0);
-            }
-            ink
-        };
         Self {
-            ink,
+            ink: Self::ink(value, p),
             shadow: value.blackhat(p.close, p.gain),
         }
+    }
+
+    /// The ink map alone, for a reader that matches nothing on the shadow.
+    pub fn ink(value: &Gray, p: &InkParams) -> Gray {
+        if p.open == 0 {
+            return value.ramp(p.lo, p.hi);
+        }
+        let bg = value.min_filter(p.open).max_filter(p.open);
+        let mut ink = value.clone();
+        for (v, b) in ink.v.iter_mut().zip(&bg.v) {
+            // little room above a near-saturated background: no ink
+            let rel = (*v - b) / (255.0 - b).max(48.0);
+            *v = ((rel - p.lo) / (p.hi - p.lo)).clamp(0.0, 1.0);
+        }
+        ink
     }
 }
 

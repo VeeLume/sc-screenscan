@@ -11,6 +11,8 @@
 //! the rest (`--all`). Each label is the widget's name in its canvas and,
 //! for a text, its font size on screen; a list's later rows carry their
 //! number. A text whose width its content decides is drawn 6 em wide.
+//! `--list` prints each element's rect and how its text sits in it, to
+//! measure a shot against.
 //!
 //! `live` shows the annotated game in a window (put it on another screen):
 //! `S` saves the frame as a PNG, `Esc` quits. The first cook of a build
@@ -82,6 +84,10 @@ struct ViewArgs {
     /// its kind; default: active texts.
     #[arg(long)]
     all: bool,
+    /// Print every annotated element: where it is placed and how its text
+    /// sits in that, tab-separated.
+    #[arg(long)]
+    list: bool,
     /// The labels' font (a TrueType file).
     #[arg(long, default_value = r"C:\Windows\Fonts\consola.ttf")]
     font: PathBuf,
@@ -102,6 +108,7 @@ struct Setup {
     eye: EyeFrom,
     fov: f32,
     all: bool,
+    list: bool,
     font: FontVec,
 }
 
@@ -132,6 +139,7 @@ impl Setup {
             eye,
             fov: args.fov,
             all: args.all,
+            list: args.list,
             font,
         })
     }
@@ -168,7 +176,40 @@ impl Setup {
             at[2],
             placed.len()
         );
+        if self.list {
+            list(&placed);
+        }
         Ok(Overlay::draw(&placed, w, h, &self.font, self.all))
+    }
+}
+
+/// One line per element: its screen rect, its font size on screen, how
+/// its text sits in the rect and which axes grow with the text.
+fn list(placed: &[OnScreen]) {
+    println!("canvas	path	row	x	y	w	h	px	h_align	v_align	auto	key");
+    for p in placed {
+        let (e, r) = (p.element, p.rect);
+        let text = e.text.as_ref().map_or(String::from("			"), |t| {
+            format!(
+                "{}	{:?}	{:?}	{}{}",
+                t.px.map_or(String::new(), |v| format!("{:.2}", v * p.scale[1])),
+                t.h_align,
+                t.v_align,
+                if t.auto_size[0] { "x" } else { "-" },
+                if t.auto_size[1] { "y" } else { "-" },
+            )
+        });
+        println!(
+            "{}	{}	{}	{:.2}	{:.2}	{:.2}	{:.2}	{text}	{}",
+            e.canvas,
+            e.path,
+            p.row,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            e.key.as_deref().unwrap_or_default()
+        );
     }
 }
 

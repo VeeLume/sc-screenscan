@@ -1225,6 +1225,7 @@ dependencies = [
  "clap",
  "image",
  "sc-screenscan",
+ "serde_json",
 ]
 
 [[package]]

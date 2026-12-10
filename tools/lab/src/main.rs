@@ -2,7 +2,12 @@
 //!
 //! ```text
 //! lab outline <image> --ship DRAK_Golem --fov 60 --eye 0,6.61,0.30 [--out x.png]
+//! lab read <dir or image> --names elements.tsv [--truth truth.json] [--out dir] [-v]
+//! lab replay <recording dir> --names elements.tsv [--limit 200]
 //! ```
+//! `read` and `replay` take the fonts and texts from the install whose
+//! `Data.p4k` is `--p4k` or `SCREENSCAN_P4K`. `--out` saves crops of the
+//! screenshots only, never anything rendered from the fonts.
 //!
 //! Build it with `--release`: the first cook of a build parses the game data.
 
@@ -12,6 +17,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use image::{Rgba, RgbaImage};
 use sc_screenscan::{Body, EyeFrom, Hud, OnScreen, View};
+
+mod read;
+mod replay;
+mod session;
 
 #[derive(Parser)]
 #[command(
@@ -52,6 +61,42 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Read the mining scan panel on screenshots; with --truth, score it.
+    Read {
+        /// A screenshot, or a folder of them.
+        path: PathBuf,
+        #[command(flatten)]
+        source: session::Source,
+        /// Hand-labelled values per screenshot (`truth.json`): entries of
+        /// mode `mining` and state `scanned` are scored.
+        #[arg(long)]
+        truth: Option<PathBuf>,
+        /// Only the screenshots whose name holds this.
+        #[arg(long)]
+        only: Option<String>,
+        /// Where the bands of misread shots are saved (screenshot crops).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Every field's read with its score and margin, tab-separated.
+        #[arg(long)]
+        tsv: Option<PathBuf>,
+        /// Every shot and every field, not only the misread ones.
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Read a recording's whole frames in play order, tracking, and
+    /// compare with its recorded reads (`reads.jsonl`).
+    Replay {
+        dir: PathBuf,
+        #[command(flatten)]
+        source: session::Source,
+        /// Stop after this many whole frames.
+        #[arg(long, default_value_t = usize::MAX)]
+        limit: usize,
+        /// A line per frame.
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -81,6 +126,36 @@ fn main() -> Result<()> {
             };
             outline(&cache, &image, &ship, fov, eye, out, all)
         }
+        Command::Read {
+            path,
+            source,
+            truth,
+            only,
+            out,
+            tsv,
+            verbose,
+        } => read::run(
+            &session::Session::load(&cache, &source)?,
+            &read::Args {
+                path: &path,
+                truth: truth.as_deref(),
+                only: only.as_deref(),
+                out: out.as_deref(),
+                tsv: tsv.as_deref(),
+                verbose,
+            },
+        ),
+        Command::Replay {
+            dir,
+            source,
+            limit,
+            verbose,
+        } => replay::run(
+            &session::Session::load(&cache, &source)?,
+            &dir,
+            limit,
+            verbose,
+        ),
     }
 }
 

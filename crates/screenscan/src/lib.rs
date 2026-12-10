@@ -4,11 +4,12 @@
 //!    game's own data through sc-holotable (layouts, the HUD projector's
 //!    placement, the view), not learned from captures.
 //! 2. **Read**: the plain values an element shows (not yet).
-//! 3. **Cross-check**: values against the game's maths or the caller's data
-//!    (not yet).
+//! 3. **Cross-check** ([`check`]): values against the game's maths, against
+//!    each other over many frames, or against the caller's data.
 //!
 //! sc-holotable's types stay inside: what this crate hands out is its own.
 
+pub mod check;
 pub mod locate;
 pub mod read;
 pub mod spec;

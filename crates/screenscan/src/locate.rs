@@ -32,7 +32,7 @@ use crate::Error;
 use crate::spec::{self, Bound, ElementId, Repeat, TextStyle};
 
 /// Bumped when a cooked [`Hud`] gains something or its values change.
-const COOK: u32 = 5;
+const COOK: u32 = 6;
 
 /// The side of the card-pixel square [`Hud::locate`] measures the local
 /// screen scale with.
@@ -178,6 +178,45 @@ impl Element {
             path: &self.path,
         }
     }
+}
+
+/// Where an auto-sized text is drawn. Its box shrinks to the text about
+/// its pivot point, so the rect the data solves is only the box it was
+/// designed in: the text sits in that rect at the pivot's fraction, whatever
+/// alignment the widget names (the Golem's `LOCK TARG AUTO`, top-aligned
+/// with a pivot at mid-height, are drawn at mid-height; `GSAF`, with a pivot
+/// at the top, at the top). A pivot at a start, a middle or an end is told
+/// as that alignment in the rect; any other leaves the axis to the content,
+/// hung from the pivot point. An axis a `scale` flips is left as it is.
+fn hang(place: Place, style: &mut TextStyle, pivot: [f32; 2], scale: [f32; 2]) -> Place {
+    let mut place = place;
+    for axis in 0..2 {
+        if !style.auto_size[axis] || scale[axis] < 0.0 {
+            continue;
+        }
+        let at = [0.0, 0.5, 1.0]
+            .iter()
+            .position(|f| (pivot[axis] - f).abs() < 1e-3);
+        match (at, axis) {
+            (Some(0), 0) => style.h_align = spec::HAlign::Left,
+            (Some(1), 0) => style.h_align = spec::HAlign::Center,
+            (Some(_), 0) => style.h_align = spec::HAlign::Right,
+            (Some(0), _) => style.v_align = spec::VAlign::Top,
+            (Some(1), _) => style.v_align = spec::VAlign::Center,
+            (Some(_), _) => style.v_align = spec::VAlign::Bottom,
+            (None, _) => {
+                let (point, mut size) = match place {
+                    Place::Rect([x, y, w, h]) => {
+                        ([x + pivot[0] * w, y + pivot[1] * h], [Some(w), Some(h)])
+                    }
+                    Place::Anchored { point, size, .. } => (point, size),
+                };
+                size[axis] = None;
+                place = Place::Anchored { point, pivot, size };
+            }
+        }
+    }
+    place
 }
 
 /// An element's place in card pixels.
@@ -508,7 +547,7 @@ impl Hud {
                                 },
                                 Placement::Runtime => continue,
                             };
-                            let text = w.text.as_ref().map(|style| {
+                            let mut text = w.text.as_ref().map(|style| {
                                 // A text field's font and size come from its
                                 // preset, under the ship's brand.
                                 let style = match w.kind {
@@ -517,6 +556,18 @@ impl Hud {
                                 };
                                 spec::text_style(&style, l.scale, &fonts, &faces)
                             });
+                            // A flex container places its items itself:
+                            // what their pivots do there is not known.
+                            let in_flex = w.affects_layout
+                                && w.parent
+                                    .and_then(|p| canvas.widget(p))
+                                    .is_some_and(|p| p.flex.is_some());
+                            let place = match &mut text {
+                                Some(style) if !in_flex => {
+                                    hang(place, style, w.frame.pivot, l.scale)
+                                }
+                                _ => place,
+                            };
                             let repeat = l.repeat.map(|r| {
                                 let list = layout[r.list.index()].placement.rect();
                                 Repeat {
@@ -741,6 +792,77 @@ mod tests {
         assert_eq!(place.rect(), [100.0, 40.0, 0.0, 20.0]);
     }
 
+    fn auto_sized(h: spec::HAlign, v: spec::VAlign) -> TextStyle {
+        TextStyle {
+            h_align: h,
+            v_align: v,
+            auto_size: [true, true],
+            ..element("T", Place::Rect([0.0; 4]), None)
+                .text
+                .expect("a text")
+        }
+    }
+
+    #[test]
+    fn an_auto_sized_text_sits_at_its_pivot() {
+        use spec::{HAlign, VAlign};
+        let rect = Place::Rect([10.0, 20.0, 42.0, 42.0]);
+        // `LOCK`: named top-aligned, drawn at mid-height
+        let mut lock = auto_sized(HAlign::Left, VAlign::Top);
+        assert_eq!(hang(rect, &mut lock, [0.0, 0.5], [1.0, 1.0]), rect);
+        assert_eq!((lock.h_align, lock.v_align), (HAlign::Left, VAlign::Center));
+        // `GSAF`: a pivot at the top-left keeps it there
+        let mut gsaf = auto_sized(HAlign::Left, VAlign::Top);
+        assert_eq!(hang(rect, &mut gsaf, [0.0, 0.0], [1.0, 1.0]), rect);
+        assert_eq!((gsaf.h_align, gsaf.v_align), (HAlign::Left, VAlign::Top));
+        // the alignment named does not count, on either axis
+        let mut value = auto_sized(HAlign::Right, VAlign::Top);
+        assert_eq!(hang(rect, &mut value, [0.5, 1.0], [1.0, 1.0]), rect);
+        assert_eq!(
+            (value.h_align, value.v_align),
+            (HAlign::Center, VAlign::Bottom)
+        );
+        // only on the axes that grow, and not where a scale flips
+        let mut fixed = auto_sized(HAlign::Right, VAlign::Top);
+        fixed.auto_size = [false, true];
+        hang(rect, &mut fixed, [0.5, 0.5], [1.0, -1.0]);
+        assert_eq!((fixed.h_align, fixed.v_align), (HAlign::Right, VAlign::Top));
+    }
+
+    #[test]
+    fn a_pivot_no_alignment_names_leaves_the_axis_to_the_content() {
+        let mut label = auto_sized(spec::HAlign::Left, spec::VAlign::Top);
+        let place = hang(
+            Place::Rect([100.0, 50.0, 56.0, 56.0]),
+            &mut label,
+            [0.0, 0.25],
+            [1.0, 1.0],
+        );
+        assert_eq!(
+            place,
+            Place::Anchored {
+                point: [100.0, 64.0],
+                pivot: [0.0, 0.25],
+                size: [Some(56.0), None],
+            }
+        );
+        assert_eq!(label.v_align, spec::VAlign::Top);
+        // an axis already left to the content stays so
+        let anchored = Place::Anchored {
+            point: [5.0, 5.0],
+            pivot: [0.0, 0.25],
+            size: [None, Some(20.0)],
+        };
+        assert_eq!(
+            hang(anchored, &mut label, [0.0, 0.25], [1.0, 1.0]),
+            Place::Anchored {
+                point: [5.0, 5.0],
+                pivot: [0.0, 0.25],
+                size: [None, None],
+            }
+        );
+    }
+
     #[test]
     #[ignore = "cooks from the game install; SCREENSCAN_CACHE names the cook cache"]
     fn the_golem_has_every_mining_element() {
@@ -756,6 +878,18 @@ mod tests {
         let resistance = hud.element(Mining::Resistance).expect("checked above");
         let bound = resistance.bound.as_ref().expect("a bound value");
         assert_eq!(bound.suffix(), Some("@ea_ui_SymbolPercentage"));
+        // Auto-sized texts sit at their pivots: both rows of toggles at
+        // mid-height, `GSAF` at the top, though the data names all of them
+        // top-aligned.
+        let v_align = |key: &str| {
+            let e = hud.by_key(key).next().expect(key);
+            e.text.as_ref().expect("a text").v_align
+        };
+        for key in ["@flightHUD_Label_LOCK", "@flightHUD_Label_GEAR"] {
+            assert_eq!(v_align(key), spec::VAlign::Center, "{key}");
+        }
+        assert_eq!(v_align("@flightHUD_Label_GSAF"), spec::VAlign::Top);
+        assert_eq!(style.v_align, spec::VAlign::Center, "mass: {style:?}");
         for id in [
             Mining::CompositionAmount,
             Mining::CompositionName,

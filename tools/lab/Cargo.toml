@@ -17,3 +17,4 @@ sc-screenscan = { workspace = true }
 anyhow = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 image = { workspace = true, features = ["png", "jpeg"] }
+serde_json = { workspace = true }

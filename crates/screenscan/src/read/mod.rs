@@ -11,6 +11,8 @@
 //! - [`words`]: a band matched against a closed list of strings.
 //! - [`register`]: where the located HUD really is in a frame, from its
 //!   fixed texts; the pose each reader samples its element with.
+//! - [`scan`]: the mining scan panel read whole on those, each field's
+//!   place, font and grammar taken from the located element.
 //!
 //! An element's rect comes from the locate layer; its font, size, spacing
 //! and number format are plain arguments here.
@@ -21,4 +23,5 @@ pub mod gauge;
 pub mod glyph;
 pub mod image;
 pub mod register;
+pub mod scan;
 pub mod words;
