@@ -463,7 +463,7 @@ pub(crate) fn bound(expr: &data::TextExpr) -> Bound {
             parts: parts.iter().map(bound).collect(),
             space: *with_space,
         },
-        E::Choice { options } => Bound::Choice(options.iter().map(|o| bound(&o.text)).collect()),
+        E::Choice { options, .. } => Bound::Choice(options.iter().map(|o| bound(&o.text)).collect()),
         E::Case { case: c, input } => Bound::Case {
             case: case(c),
             input: Box::new(bound(input)),
