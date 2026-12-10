@@ -12,6 +12,19 @@
 //! - the names a band can show: a list file and a hardcoded difficulty
 //!   list instead of the game's localisation.
 //!
+//! - the policy that joins the primitives: a number is read on the ink
+//!   map under its field's grammars (pinned where the layout sets it),
+//!   then decided again on a clear view of its colour channels when there
+//!   is one (`clear_view`, `second_look`); the difficulty is read against
+//!   its bar on the dimmest channel; what counts as a sure read
+//!   (`sure_*`). All of it belongs to the element spec's reader.
+//!
+//! `--recording <dir>` measures a Starlume recording instead (its
+//! `reads.jsonl` gives the pose and what stands in for truth; `*` marks
+//! the fields whose truth is another reader's unchecked text), `--sample`
+//! and `--part from:to` pick the frames, `--tsv` writes every read with
+//! its score and margin.
+//!
 //! The fonts come from the user's install at run time. Nothing rendered
 //! from them is written anywhere: `--out` saves crops of the screenshots
 //! only.
@@ -29,8 +42,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use sc_screenscan::read::font::{Case, Font, Fonts, Look, Style};
-use sc_screenscan::read::glyph::{GlyphSet, Grammar, LineRead, Params, Slot, read_line};
-use sc_screenscan::read::image::{Features, Frame, Gray, InkParams, Pose};
+use sc_screenscan::read::glyph::{GlyphSet, Grammar, Line, Params, second_look};
+use sc_screenscan::read::image::{Channel, ClearParams, Features, Frame, Gray, InkParams, Pose, clear_view};
 use sc_screenscan::read::words::{Fit, Vocabulary, WordMatch};
 
 /// A band in reference px from the MASS label's top-left:
@@ -73,6 +86,31 @@ impl Knobs {
             ("digit_lo", 0.1),
             ("digit_hi", 0.4),
             ("phases", 2.0),
+            // 1: a line's digits are decided again on its clear view (the
+            // colour channels that don't clip), where it has one; drawn
+            // as `--looks`, or as below
+            ("clear", 1.0),
+            ("clear_blur", 0.55),
+            ("clear_lo", 0.15),
+            ("clear_clipped", 0.1),
+            ("clear_contrast", 20.0),
+            ("clear_filled", 0.25),
+            // unclipped channels a view needs: the rows' orange text is
+            // read from one; the values' near-white text only from two,
+            // whose difference drops the rock behind it
+            ("clear_channels", 1.0),
+            ("clear_channels_value", 2.0),
+            // a clear read counts when its weakest glyph scores this
+            ("clear_floor", 0.6),
+            // the second look's phases per axis
+            ("phases2", 3.0),
+            // where the numbers are pinned in their bands (first pen, or
+            // the last advance's end), and how loosely; 0: nowhere
+            ("value_x", 8.0),
+            ("pct_x", 8.5),
+            ("quality_x1", 42.0),
+            ("pin_tol", 4.0),
+            ("reach", 0.75),
             // row names and the difficulty
             ("name_px", 16.0),
             ("name_stretch", 1.05),
@@ -82,6 +120,10 @@ impl Knobs {
             ("diff_px", 15.5),
             ("diff_stretch", 1.2),
             ("diff_spacing", 0.0),
+            // the difficulty's ink is taken against an opening this wide
+            // (wider than a stroke, lower than its bar); 0: the panel's
+            ("diff_open", 11.0),
+            ("diff_dim", 1.0),
             // the ink map: against the local background
             ("ink_lo", 0.3),
             ("ink_hi", 1.0),
@@ -111,6 +153,12 @@ impl Knobs {
             ("step_tol", 1.5),
             // 0: ink, 1: shadow, 2: the better-scoring of the two
             ("feature", 0.0),
+            // a read at least this good in score and margin counts as
+            // sure: digits, words
+            ("sure_ds", 0.75),
+            ("sure_dm", 0.25),
+            ("sure_ws", 0.6),
+            ("sure_wm", 0.08),
         ]))
     }
 
@@ -128,6 +176,19 @@ struct Args {
     only: Option<String>,
     scanbin: Option<PathBuf>,
     fit: Option<String>,
+    /// The looks digits are rendered in: `blur:lo:hi` each (lo < 0: no
+    /// ramp), comma-separated; and the sizes, as factors of the fitted px.
+    looks: Vec<Look>,
+    sizes: Vec<f32>,
+    /// A Starlume mining recording to read instead of the labelled shots,
+    /// and how many of its frames.
+    recording: Option<PathBuf>,
+    sample: usize,
+    /// The part of the recording sampled, as fractions of its length:
+    /// one part to look at failures in, the rest held out.
+    part: (f32, f32),
+    /// Every read with its score and margin, tab-separated.
+    tsv: Option<PathBuf>,
     verbose: bool,
     knobs: Knobs,
 }
@@ -143,6 +204,12 @@ fn args() -> Result<Args> {
         only: None,
         scanbin: None,
         fit: None,
+        looks: Vec::new(),
+        sizes: vec![1.0],
+        recording: None,
+        sample: 300,
+        part: (0.0, 1.0),
+        tsv: None,
         verbose: false,
         knobs: Knobs::new(),
     };
@@ -160,6 +227,24 @@ fn args() -> Result<Args> {
             "--only" => a.only = Some(value()?),
             "--scanbin" => a.scanbin = Some(value()?.into()),
             "--fit" => a.fit = Some(value()?),
+            "--recording" => a.recording = Some(value()?.into()),
+            "--sample" => a.sample = value()?.parse()?,
+            "--part" => {
+                let v = value()?;
+                let (lo, hi) = v.split_once(':').ok_or_else(|| anyhow!("--part from:to"))?;
+                a.part = (lo.parse()?, hi.parse()?);
+            }
+            "--tsv" => a.tsv = Some(value()?.into()),
+            "--looks" => {
+                for l in value()?.split(',') {
+                    let n: Vec<f32> = l.split(':').map(str::parse).collect::<Result<_, _>>()?;
+                    let [blur, lo, hi] = n[..] else {
+                        return Err(anyhow!("--looks blur:lo:hi,..."));
+                    };
+                    a.looks.push(Look { blur, ramp: (lo >= 0.0).then_some((lo, hi)) });
+                }
+            }
+            "--sizes" => a.sizes = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?,
             "-v" => a.verbose = true,
             "--set" => {
                 let kv = value()?;
@@ -182,8 +267,11 @@ fn args() -> Result<Args> {
 
 /// What the readers are built from, once per run.
 struct Kit {
-    values: GlyphSet,
-    row_digits: GlyphSet,
+    /// The digits as the ink shows them, then as a clear view shows them
+    /// (a set per look and size, at the second look's finer phases).
+    values: [Vec<GlyphSet>; 2],
+    row_digits: [Vec<GlyphSet>; 2],
+    clear: ClearParams,
     names: Vocabulary,
     rocks: Vocabulary,
     difficulty: Vocabulary,
@@ -199,7 +287,8 @@ struct Kit {
 const DIFFICULTIES: [&str; 6] = ["EASY", "MEDIUM", "HARD", "CHALLENGING", "EXTREME", "IMPOSSIBLE"];
 const INERT: &str = "INERT MATERIALS";
 
-fn kit(fonts: &Fonts, names: &[String], k: &Knobs, scanbin: Option<&Path>) -> Result<Kit> {
+fn kit(fonts: &Fonts, names: &[String], a: &Args) -> Result<Kit> {
+    let (k, scanbin) = (&a.knobs, a.scanbin.as_deref());
     let face = |name: &str| fonts.face(name).ok_or_else(|| anyhow!("no face {name}"));
     let bold = face("Blender Pro Bold")?;
     let look = |what: &str| Look {
@@ -207,21 +296,32 @@ fn kit(fonts: &Fonts, names: &[String], k: &Knobs, scanbin: Option<&Path>) -> Re
         ramp: (k.get(&format!("{what}_lo")) >= 0.0)
             .then(|| (k.get(&format!("{what}_lo")), k.get(&format!("{what}_hi")))),
     };
-    let digits = |what: &str| -> Result<GlyphSet> {
-        let style = Style {
-            stretch: k.get(&format!("{what}_stretch")),
-            ..Style::new(k.get(&format!("{what}_px")))
-        };
-        Ok(match scanbin {
-            Some(path) => scanbin_set(path)?,
-            None => GlyphSet::render(
-                bold,
-                "0123456789.%",
-                &style,
-                &look("digit"),
-                k.get("phases") as usize,
-            ),
-        })
+    let digits = |what: &str, looks: &[Look], sizes: &[f32], phases: &str| -> Vec<GlyphSet> {
+        let mut sets = Vec::new();
+        for look in looks {
+            for size in sizes {
+                let style = Style {
+                    stretch: k.get(&format!("{what}_stretch")),
+                    ..Style::new(k.get(&format!("{what}_px")) * size)
+                };
+                sets.push(GlyphSet::render(bold, "0123456789.%", &style, look, k.get(phases) as usize));
+            }
+        }
+        sets
+    };
+    let clear_looks = if a.looks.is_empty() {
+        vec![Look::blurred(k.get("clear_blur"))]
+    } else {
+        a.looks.clone()
+    };
+    let all = |what: &str| -> Result<[Vec<GlyphSet>; 2]> {
+        Ok([
+            match scanbin {
+                Some(path) => vec![scanbin_set(path)?],
+                None => digits(what, &[look("digit")], &[1.0], "phases"),
+            },
+            digits(what, &clear_looks, &a.sizes, "phases2"),
+        ])
     };
     // names are set uppercase and unkerned, at a few sizes around the
     // fitted one (the pose's scale is only so good)
@@ -249,8 +349,17 @@ fn kit(fonts: &Fonts, names: &[String], k: &Knobs, scanbin: Option<&Path>) -> Re
         ..Style::new(k.get("label_px"))
     };
     Ok(Kit {
-        values: digits("value")?,
-        row_digits: digits("row")?,
+        values: all("value")?,
+        row_digits: all("row")?,
+        clear: ClearParams {
+            lo: k.get("clear_lo"),
+            clipped: k.get("clear_clipped"),
+            contrast: k.get("clear_contrast"),
+            filled: k.get("clear_filled"),
+            channels: k.get("clear_channels") as usize,
+            open: k.get("ink_open") as usize,
+            ..ClearParams::default()
+        },
         names: Vocabulary::render(bold, &around("name"), blur, phases, row_words),
         rocks: Vocabulary::render(bold, &around("rock"), blur, phases, names),
         difficulty: Vocabulary::render(bold, &around("diff"), blur, phases, DIFFICULTIES),
@@ -266,6 +375,7 @@ fn kit(fonts: &Fonts, names: &[String], k: &Knobs, scanbin: Option<&Path>) -> Re
             min_score: k.get("min_score"),
             min_contrast: k.get("min_contrast"),
             step_tol: k.get("step_tol"),
+            reach: k.get("reach"),
             ..Params::default()
         },
         fit: if k.get("fit_band") > 0.5 { Fit::Band } else { Fit::Window },
@@ -354,110 +464,208 @@ fn first_row(ink: &Gray) -> Option<f32> {
     None
 }
 
-/// One frame's reads, as text; `None`: not read.
+/// The panel's red, green and blue, for the lines' clear views.
+fn colours(frame: &Frame, pose: &Pose, k: &Knobs) -> Option<[Gray; 3]> {
+    let rect = [PANEL.0, PANEL.1, PANEL.2 - PANEL.0, PANEL.3 - PANEL.1];
+    (k.get("clear") > 0.5)
+        .then(|| [Channel::Red, Channel::Green, Channel::Blue].map(|c| frame.patch_of(pose, rect, c)))
+}
+
+/// One field's read: its text (`None`: not read), the weakest glyph's or
+/// the word's score, and the margin over the runner-up.
+#[derive(Debug, Default, Clone)]
+struct Got {
+    text: Option<String>,
+    score: f32,
+    margin: f32,
+    /// What decided it: `1` the first read, `c` a second look at the
+    /// clear view.
+    by: char,
+    /// The columns of its band a number's pens span.
+    span: (f32, f32),
+}
+
+/// One frame's reads.
 #[derive(Debug, Default, Clone)]
 struct Reads {
-    rock: Option<String>,
-    mass: Option<String>,
-    resist: Option<String>,
-    instab: Option<String>,
-    difficulty: Option<String>,
+    rock: Got,
+    mass: Got,
+    resist: Got,
+    instab: Got,
+    difficulty: Got,
     /// (percent, name, quality)
-    rows: Vec<(Option<String>, Option<String>, Option<String>)>,
-    /// Per field read: its label, the weakest glyph's or the word's score,
-    /// and the margin.
-    detail: Vec<(String, String, f32, f32)>,
+    rows: Vec<[Got; 3]>,
+    views: Vec<Gray>,
+    ms: [f32; 4],
 }
 
 struct Reader<'a> {
     kit: &'a Kit,
+    /// The panel's brightest channel and how its ink is cut.
+    value: &'a Gray,
+    ink: InkParams,
     f: &'a Features,
-    detail: Vec<(String, String, f32, f32)>,
+    colours: Option<&'a [Gray; 3]>,
+    knobs: &'a Knobs,
+    /// The lines' clear views, for `--out`.
+    views: Vec<Gray>,
+    /// ms spent: first reads, clear views, second looks, words.
+    ms: [f32; 4],
 }
 
 impl Reader<'_> {
-    fn number(&mut self, what: &str, b: Band, g: &Grammar) -> Option<String> {
-        let set = if what.ends_with("pct") {
-            &self.kit.row_digits
-        } else {
-            &self.kit.values
+    fn number(&mut self, what: &str, b: Band, g: &[Grammar]) -> Got {
+        let sets = if what == "pct" { &self.kit.row_digits } else { &self.kit.values };
+        let p = &self.kit.params;
+        let map = if self.kit.feature == 1 { &self.f.shadow } else { &self.f.ink };
+        let ink = band(map, b);
+        let chars = g.iter().map(Grammar::chars).collect::<String>();
+        let t = Instant::now();
+        let first = sets[0]
+            .iter()
+            .filter_map(|set| Line::new(&ink, set, &chars, p).read_any(g))
+            .max_by(|x, y| x.1.evidence(p.bias).total_cmp(&y.1.evidence(p.bias)));
+        self.ms[0] += t.elapsed().as_secs_f32() * 1e3;
+        let Some((gi, first)) = first else {
+            self.views.push(Gray::new(1, 1));
+            return Got::default();
         };
-        let on = |f: &Gray| read_line(&band(f, b), set, g, &self.kit.params);
-        let total = |r: &LineRead| r.glyphs.iter().map(|g| g.score).sum::<f32>();
-        let read = match self.kit.feature {
-            0 => on(&self.f.ink),
-            1 => on(&self.f.shadow),
-            _ => match (on(&self.f.ink), on(&self.f.shadow)) {
-                (Some(a), Some(b)) => Some(if total(&b) > total(&a) { b } else { a }),
-                (a, b) => a.or(b),
-            },
-        }?;
-        self.detail
-            .push((what.into(), read.text.clone(), read.score(), read.margin()));
-        Some(read.text)
+        // where the text is, a pixel around: a neighbour's text is not
+        // this text's colour
+        let (x0, x1) = first.span();
+        let cols = (x0 - 1.0).max(0.0) as usize..(x1 + 2.0) as usize;
+        let t = Instant::now();
+        let row = matches!(what, "pct" | "quality");
+        let how = ClearParams {
+            channels: if row { self.kit.clear.channels } else { self.knobs.get("clear_channels_value") as usize },
+            ..self.kit.clear
+        };
+        let clear = self
+            .colours
+            .and_then(|c| clear_view([&band(&c[0], b), &band(&c[1], b), &band(&c[2], b)], &ink, cols, &how));
+        self.ms[1] += t.elapsed().as_secs_f32() * 1e3;
+        // a view that shows the text matches its glyphs well; one that
+        // doesn't is no witness
+        let t = Instant::now();
+        let again = clear.as_ref().and_then(|view| {
+            second_look(view, &first, &g[gi], &sets[1], p)
+                .filter(|r| r.score() >= self.knobs.get("clear_floor"))
+                .map(|r| (r, 'c'))
+        });
+        self.ms[2] += t.elapsed().as_secs_f32() * 1e3;
+        self.views.push(clear.unwrap_or_else(|| Gray::new(1, 1)));
+        let (r, by) = again.unwrap_or((first, '1'));
+        Got {
+            score: r.score(),
+            margin: r.margin(),
+            span: r.span(),
+            text: Some(r.text),
+            by,
+        }
     }
 
-    fn word(&mut self, what: &str, b: Band, v: &Vocabulary, min: f32) -> Option<String> {
+    /// `open`: the ink's opening for this band, when it isn't the panel's.
+    fn word(&mut self, b: Band, v: &Vocabulary, min: f32, open: Option<usize>) -> Got {
+        let t = Instant::now();
+        // White text on a coloured bar: against the bar, not against what
+        // is behind it, and in the weakest channel, where the bar is dark
+        // and the text still white (a red bar clips the brightest one).
+        let own = open.map(|open| {
+            let mut v = band(self.value, b);
+            if let Some(c) = self.colours.filter(|_| self.knobs.get("diff_dim") > 0.5) {
+                let (g, bl) = (band(&c[1], b), band(&c[2], b));
+                v = band(&c[0], b);
+                for (v, (g, b)) in v.v.iter_mut().zip(g.v.iter().zip(&bl.v)) {
+                    *v = v.min(*g).min(*b);
+                }
+            }
+            Features::of(&v, &InkParams { open, ..self.ink })
+        });
+        self.views.extend(own.as_ref().map(|f| f.ink.clone()));
+        let f = own.as_ref().map_or(self.f, |f| f);
+        let b = if own.is_some() { (PANEL.0, PANEL.1, PANEL.0 + b.2 - b.0, PANEL.1 + b.3 - b.1) } else { b };
         let on = |f: &Gray| v.best(&band(f, b), self.kit.fit);
         let pick = |a: Option<WordMatch>, b: Option<WordMatch>| match (a, b) {
             (Some(a), Some(b)) => Some(if b.score > a.score { b } else { a }),
             (a, b) => a.or(b),
         };
         let m = match self.kit.feature {
-            0 => on(&self.f.ink),
-            1 => on(&self.f.shadow),
-            _ => pick(on(&self.f.ink), on(&self.f.shadow)),
-        }?;
-        let text = v.text(m.index).to_uppercase();
-        self.detail
-            .push((what.into(), text.clone(), m.score, m.runner_up.map_or(1.0, |r| r.1)));
-        (m.score >= min).then_some(text)
+            0 => on(&f.ink),
+            1 => on(&f.shadow),
+            _ => pick(on(&f.ink), on(&f.shadow)),
+        };
+        self.ms[3] += t.elapsed().as_secs_f32() * 1e3;
+        m.map_or_else(Got::default, |m| Got {
+            text: (m.score >= min).then(|| v.text(m.index).to_uppercase()),
+            score: m.score,
+            margin: m.margin,
+            by: '1',
+            span: (m.x as f32, m.y as f32),
+        })
     }
 }
 
-fn read(kit: &Kit, f: &Features) -> Reads {
-    const D: &str = "0123456789";
+fn read(
+    kit: &Kit,
+    value: &Gray,
+    ink: InkParams,
+    f: &Features,
+    colours: Option<&[Gray; 3]>,
+    knobs: &Knobs,
+) -> Reads {
     let mut r = Reader {
         kit,
+        value,
+        ink,
         f,
-        detail: Vec::new(),
+        colours,
+        knobs,
+        views: Vec::new(),
+        ms: [0.0; 4],
     };
-    let int = |max| Grammar::new(vec![Slot::new(D, 1, max)]);
+    let bar = (knobs.get("diff_open") > 0.5).then(|| knobs.get("diff_open") as usize);
+    // what the panel can show: a mass is whole or has two decimals, a
+    // resistance is 0..100, a quality 0..1000
+    let n = Grammar::number;
+    // where the layout sets them in their bands: the values and the
+    // percentages from the left, the qualities from the right
+    let tol = knobs.get("pin_tol");
+    let pin = |g: Grammar, what: &str| match (tol > 0.0, what) {
+        (false, _) => g,
+        (_, "quality") => g.ending(knobs.get("quality_x1"), tol),
+        _ => g.starting(knobs.get(&format!("{what}_x")), tol),
+    };
+    let pct = [n((1, 2), 2, Some('%')), Grammar::literal("100.00%")].map(|g| pin(g, "pct"));
+    let quality = [n((1, 3), 0, None), Grammar::literal("1000")].map(|g| pin(g, "quality"));
+    let value = |g: [Grammar; 2]| g.map(|g| pin(g, "value"));
     let mut out = Reads {
-        mass: r.number("mass", MASS, &int(6)),
-        resist: r.number("resist", RESIST, &Grammar::number((1, 3), 0, Some('%'))),
-        instab: r.number("instab", INSTAB, &Grammar::number((1, 3), 2, None)),
-        difficulty: r.word("difficulty", DIFFICULTY, &kit.difficulty, 0.35),
-        rock: r.word("rock", ROCK_NAME, &kit.rocks, 0.35),
+        mass: r.number("mass", MASS, &value([n((1, 6), 0, None), n((1, 4), 2, None)])),
+        resist: r.number("resist", RESIST, &value([n((1, 2), 0, Some('%')), Grammar::literal("100%")])),
+        instab: r.number("instab", INSTAB, &[pin(n((1, 4), 2, None), "value")]),
+        difficulty: r.word(DIFFICULTY, &kit.difficulty, 0.35, bar),
+        rock: r.word(ROCK_NAME, &kit.rocks, 0.35, None),
         ..Reads::default()
     };
     let row0 = first_row(&f.ink).unwrap_or(ROW0);
-    let mut total = 0.0;
     for i in 0..MAX_ROWS {
         let dy = row0 - 6.0 + i as f32 * ROW_PITCH;
-        let pct = r.number(
-            &format!("row{i} pct"),
-            shift(ROW_PCT, dy),
-            &Grammar::number((1, 3), 2, Some('%')),
-        );
-        let name = r.word(&format!("row{i} name"), shift(ROW_NAME, dy), &kit.names, 0.5);
+        let pct = r.number("pct", shift(ROW_PCT, dy), &pct);
+        let name = r.word(shift(ROW_NAME, dy), &kit.names, 0.5, None);
         // a row has a percentage and a name; what follows the list has
         // neither (one of them may be covered by a world marker)
-        if pct.is_none() && name.is_none() {
+        if pct.text.is_none() && name.text.is_none() {
             break;
         }
-        let quality = r.number(&format!("row{i} quality"), shift(ROW_QUAL, dy), &int(4));
-        if let Some(pct) = &pct {
-            total += pct.trim_end_matches('%').parse::<f32>().unwrap_or(0.0);
-        }
-        let inert = name.as_deref() == Some(INERT);
+        let quality = r.number("quality", shift(ROW_QUAL, dy), &quality);
+        let inert = name.text.as_deref() == Some(INERT);
         let had_ore = !out.rows.is_empty();
-        out.rows.push((pct, name, quality));
-        if (inert && had_ore) || total >= 101.0 {
+        out.rows.push([pct, name, quality]);
+        if inert && had_ore {
             break;
         }
     }
-    out.detail = r.detail;
+    out.views = r.views;
+    out.ms = r.ms;
     out
 }
 
@@ -661,33 +869,188 @@ fn shot_of(shots: &Path, key: &str) -> Result<Option<PathBuf>> {
         }))
 }
 
-#[derive(Default)]
-struct Tally {
-    /// field → (right, of)
-    fields: BTreeMap<&'static str, (u32, u32)>,
+/// What a frame shows, as far as it is known; `None`: not known.
+#[derive(Debug, Default, Clone)]
+struct Truth {
+    rock: Option<String>,
+    mass: Option<String>,
+    resist: Option<String>,
+    instab: Option<String>,
+    difficulty: Option<String>,
+    /// (percent, name, quality)
+    rows: Vec<[Option<String>; 3]>,
+    /// The rock's name, the difficulty and the qualities are another
+    /// reader's unchecked reads: tallied apart, as agreement.
+    hearsay: bool,
 }
 
-impl Tally {
-    fn add(&mut self, field: &'static str, read: Option<&str>, truth: &str) -> bool {
-        let ok = read == Some(truth);
-        let e = self.fields.entry(field).or_default();
-        e.0 += ok as u32;
-        e.1 += 1;
-        ok
+/// One frame to read.
+struct Shot {
+    key: String,
+    shot: PathBuf,
+    /// Where the MASS label is said to be.
+    pose: Pose,
+    truth: Truth,
+    note: String,
+}
+
+/// The labelled screenshots.
+fn shots(a: &Args) -> Result<Vec<Shot>> {
+    let truth: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&a.truth).with_context(|| a.truth.display().to_string())?,
+    )?;
+    let mut out = Vec::new();
+    for (key, v) in truth.as_object().ok_or_else(|| anyhow!("truth.json: not an object"))? {
+        if v["mode"] != "mining" || v["state"] != "scanned" {
+            continue;
+        }
+        let Some(bx) = v["mass_label_box"].as_array() else {
+            eprintln!("{key}: no MASS label box");
+            continue;
+        };
+        let bx: Vec<f32> = bx.iter().filter_map(|n| n.as_f64().map(|n| n as f32)).collect();
+        let s = |k: &str| v[k].as_str().map(str::to_string);
+        let rows = v["rows"].as_array().cloned().unwrap_or_default();
+        out.push(Shot {
+            key: key.clone(),
+            shot: shot_of(&a.shots, key)?.ok_or_else(|| anyhow!("{key}: no screenshot"))?,
+            // the labelled box is the label's 70x18 reference box on screen
+            pose: Pose {
+                x: bx[0],
+                y: bx[1],
+                scale: (bx[2] - bx[0]) / 70.0,
+                angle: 0.0,
+            },
+            truth: Truth {
+                rock: s("rock"),
+                mass: s("mass"),
+                resist: s("resist"),
+                instab: s("instab"),
+                difficulty: s("difficulty"),
+                rows: rows
+                    .iter()
+                    .map(|r| ["pct", "element", "quality"].map(|k| r[k].as_str().map(str::to_string)))
+                    .collect(),
+                hearsay: false,
+            },
+            note: v["conditions"]
+                .as_array()
+                .map(|c| c.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
+/// `n` frames spread evenly over a Starlume mining recording's scans that
+/// passed its physics check (`basis` set, nothing `unsure`): near-truth for
+/// the mass, the resistance, the instability, the rows' percentages and
+/// elements (`ids`: the names file's id → name; the recorded name is that
+/// reader's unchecked text). The panel truncates, so the recorded numbers
+/// are what it showed.
+fn recording(dir: &Path, n: usize, part: (f32, f32), ids: &BTreeMap<String, String>) -> Result<Vec<Shot>> {
+    let lines = std::fs::read_to_string(dir.join("reads.jsonl"))?;
+    let mut all = Vec::new();
+    for line in lines.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let r = &v["reading"];
+        let sure = r["unsure"].as_array().is_some_and(|u| u.is_empty());
+        if v["kind"] != "scan" || r["basis"].is_null() || !sure {
+            continue;
+        }
+        let (Some(frame), Some(mass)) = (v["frame"].as_str(), r["mass"].as_f64()) else {
+            continue;
+        };
+        let num = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0);
+        let p = &r["panel"];
+        let rows = r["rows"].as_array().cloned().unwrap_or_default();
+        all.push(Shot {
+            key: frame.trim_end_matches(".png").to_string(),
+            shot: dir.join(frame),
+            pose: Pose {
+                x: num(&p["x"]) as f32,
+                y: num(&p["y"]) as f32,
+                scale: num(&p["scale"]) as f32,
+                angle: num(&p["angle"]) as f32,
+            },
+            truth: Truth {
+                rock: r["rock_name"].as_str().map(str::to_string),
+                mass: Some(if mass.fract() == 0.0 { format!("{mass:.0}") } else { format!("{mass:.2}") }),
+                resist: r["resistance"].as_f64().map(|v| format!("{v:.0}%")),
+                instab: r["instability"].as_f64().map(|v| format!("{v:.2}")),
+                difficulty: r["difficulty"].as_str().map(str::to_string),
+                rows: rows
+                    .iter()
+                    .map(|row| {
+                        [
+                            row["percent"].as_f64().map(|v| format!("{v:.2}%")),
+                            if row["inert"] == true {
+                                Some(INERT.to_string())
+                            } else {
+                                row["element"].as_str().and_then(|id| ids.get(id)).cloned()
+                            },
+                            Some(row["quality"].as_u64().unwrap_or(0).to_string()),
+                        ]
+                    })
+                    .collect(),
+                hearsay: true,
+            },
+            note: r["basis"].as_str().unwrap_or_default().to_string(),
+        });
+    }
+    let len = all.len() as f32;
+    let mut all: Vec<Shot> = all
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| (*i as f32) >= part.0 * len && (*i as f32) < part.1 * len)
+        .map(|(_, s)| s)
+        .collect();
+    all.retain(|c| c.shot.exists());
+    let step = (all.len() as f32 / n.max(1) as f32).max(1.0);
+    let mut out = Vec::new();
+    let mut at = 0.0f32;
+    let mut all: Vec<Option<Shot>> = all.into_iter().map(Some).collect();
+    while (at as usize) < all.len() && out.len() < n {
+        out.extend(all[at as usize].take());
+        at += step;
+    }
+    Ok(out)
+}
+
+/// A field's reads against the truth.
+#[derive(Default, Clone, Copy)]
+struct Count {
+    of: u32,
+    right: u32,
+    wrong: u32,
+    /// Of those, the reads that pass the confidence thresholds.
+    sure_right: u32,
+    sure_wrong: u32,
+}
+
+impl Count {
+    fn add(&mut self, o: Count) {
+        self.of += o.of;
+        self.right += o.right;
+        self.wrong += o.wrong;
+        self.sure_right += o.sure_right;
+        self.sure_wrong += o.sure_wrong;
     }
 }
 
 fn main() -> Result<()> {
     let a = args()?;
-    let truth: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(&a.truth).with_context(|| a.truth.display().to_string())?,
-    )?;
-    let names: Vec<String> = std::fs::read_to_string(&a.names)
+    // id, name per line
+    let ids: BTreeMap<String, String> = std::fs::read_to_string(&a.names)
         .with_context(|| a.names.display().to_string())?
         .lines()
-        .filter_map(|l| l.split('\t').nth(1).map(|n| n.trim().to_string()))
-        .filter(|n| !n.is_empty())
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(id, n)| (id.trim().to_string(), n.trim().to_uppercase()))
+        .filter(|(_, n)| !n.is_empty())
         .collect();
+    let names: Vec<String> = ids.values().cloned().collect();
     let t = Instant::now();
     let fonts = Fonts::load_from(&a.p4k)?;
     let fonts_ms = t.elapsed().as_secs_f32() * 1e3;
@@ -695,7 +1058,7 @@ fn main() -> Result<()> {
         return fit(&a, &fonts, what);
     }
     let t = Instant::now();
-    let kit = kit(&fonts, &names, &a.knobs, a.scanbin.as_deref())?;
+    let kit = kit(&fonts, &names, &a)?;
     eprintln!(
         "fonts {fonts_ms:.0} ms, templates {:.0} ms, {} names",
         t.elapsed().as_secs_f32() * 1e3,
@@ -708,100 +1071,141 @@ fn main() -> Result<()> {
         gain: a.knobs.get("shadow_gain"),
         ..InkParams::default()
     };
-    let mut tally = Tally::default();
+    let cases = match &a.recording {
+        Some(dir) => recording(dir, a.sample, a.part, &ids)?,
+        None => shots(&a)?,
+    };
+    // field → [pose bad, pose good]
+    let mut tally: BTreeMap<String, [Count; 2]> = BTreeMap::new();
     let (mut frames, mut read_ms, mut register_ms) = (0u32, 0.0f32, 0.0f32);
-    let mut whole = 0u32;
-    let entries = truth.as_object().ok_or_else(|| anyhow!("truth.json: not an object"))?;
-    for (key, v) in entries {
-        if v["mode"] != "mining" || v["state"] != "scanned" {
-            continue;
-        }
+    let (mut maps_ms, mut parts_ms) = (0.0f32, [0.0f32; 4]);
+    let (mut whole, mut posed) = (0u32, 0u32);
+    // wrong row percentages read, and those in frames whose rows still add
+    // up to 100
+    let (mut pct_wrong, mut pct_unseen) = (0u32, 0u32);
+    let mut tsv = String::from("frame\tposed\tfield\ttruth\tread\tscore\tmargin\tby\tx0\tx1\n");
+    for case in &cases {
+        let key = &case.key;
         if a.only.as_ref().is_some_and(|o| !key.contains(o.as_str())) {
             continue;
         }
-        let Some(bx) = v["mass_label_box"].as_array() else {
-            eprintln!("{key}: no MASS label box");
-            continue;
-        };
-        let bx: Vec<f32> = bx.iter().filter_map(|n| n.as_f64().map(|n| n as f32)).collect();
-        let shot = shot_of(&a.shots, key)?.ok_or_else(|| anyhow!("{key}: no screenshot"))?;
-        let img = image::open(&shot)?.to_rgba8();
+        let img = image::open(&case.shot)?.to_rgba8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         let frame = Frame::rgba(img.as_raw(), w, h).ok_or_else(|| anyhow!("{key}: bad frame"))?;
-        // the labelled box is the label's 70x18 reference box on screen
-        let mut pose = Pose {
-            x: bx[0],
-            y: bx[1],
-            scale: (bx[2] - bx[0]) / 70.0,
-            angle: 0.0,
-        };
-        let (mut label_score, mut comp_score) = (0.0, 0.0);
+        let mut pose = case.pose;
         let t = Instant::now();
+        let (label_score, comp_score);
         if a.knobs.get("register") > 0.5 {
             (pose, label_score, comp_score) = register(&frame, &kit, pose, &ink);
-        } else if a.verbose {
-            // where the labels are in the labelled pose: the homes
-            for (i, b) in [(0, LABEL), (1, COMPOSITION)] {
-                if let Some((s, u, v)) = anchor(&frame, &kit.label, i, &pose, b, &ink) {
-                    println!("  anchor {i}: {s:.2} at ({u:.0}, {v:.0})");
-                }
-            }
+        } else {
+            // how well the labels sit where the given pose has them
+            let near = |i, b: Band, home: (f32, f32)| {
+                anchor(&frame, &kit.label, i, &pose, b, &ink)
+                    .filter(|m| (m.1 - home.0).abs() <= 2.5 && (m.2 - home.1).abs() <= 2.5)
+                    .map_or(0.0, |m| m.0)
+            };
+            label_score = near(0, LABEL, kit.home);
+            comp_score = near(1, COMPOSITION, kit.comp_home);
         }
+        // Both labels found where the layout has them: the pose is good,
+        // and a wrong read is the reader's.
+        let good = label_score >= 0.6 && comp_score >= 0.6;
         register_ms += t.elapsed().as_secs_f32() * 1e3;
         let t = Instant::now();
         let rect = [PANEL.0, PANEL.1, PANEL.2 - PANEL.0, PANEL.3 - PANEL.1];
         let value = frame.patch(&pose, rect);
         let f = Features::of(&value, &ink);
-        let r = read(&kit, &f);
+        let colours = colours(&frame, &pose, &a.knobs);
+        maps_ms += t.elapsed().as_secs_f32() * 1e3;
+        let r = read(&kit, &value, ink, &f, colours.as_ref(), &a.knobs);
         read_ms += t.elapsed().as_secs_f32() * 1e3;
-        frames += 1;
-
-        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-        let mut wrong: Vec<String> = Vec::new();
-        let mut check = |field: &'static str, read: Option<&str>, truth: &str, what: String| {
-            if !tally.add(field, read, truth) {
-                wrong.push(format!("{what}: read {read:?}, is {truth:?}"));
-            }
-        };
-        check("rock", r.rock.as_deref(), &s("rock"), "rock".into());
-        check("mass", r.mass.as_deref(), &s("mass"), "mass".into());
-        check("resistance", r.resist.as_deref(), &s("resist"), "resist".into());
-        check("instability", r.instab.as_deref(), &s("instab"), "instab".into());
-        check("difficulty", r.difficulty.as_deref(), &s("difficulty"), "difficulty".into());
-        let rows = v["rows"].as_array().cloned().unwrap_or_default();
-        for (i, row) in rows.iter().enumerate() {
-            let t = |k: &str| row[k].as_str().unwrap_or_default().to_string();
-            let got = r.rows.get(i).cloned().unwrap_or_default();
-            check("row percent", got.0.as_deref(), &t("pct"), format!("row{i} pct"));
-            check("row name", got.1.as_deref(), &t("element"), format!("row{i} name"));
-            check("quality", got.2.as_deref(), &t("quality"), format!("row{i} quality"));
+        for (sum, ms) in parts_ms.iter_mut().zip(r.ms) {
+            *sum += ms;
         }
-        if r.rows.len() > rows.len() {
-            wrong.push(format!("{} rows read, {} shown", r.rows.len(), rows.len()));
+        frames += 1;
+        posed += good as u32;
+
+        let mut wrong: Vec<String> = Vec::new();
+        let mut detail: Vec<String> = Vec::new();
+        let none = Got::default();
+        let star = if case.truth.hearsay { "*" } else { "" };
+        let mut check = |field: &str, digits: bool, got: &Got, truth: &Option<String>, what: String| -> bool {
+            let Some(truth) = truth else { return true };
+            // a row's `?` is a value the labeller couldn't see
+            if truth == "?" {
+                return true;
+            }
+            let ok = got.text.as_deref() == Some(truth.as_str());
+            let (s, m) = if digits { ("sure_ds", "sure_dm") } else { ("sure_ws", "sure_wm") };
+            let sure = got.score >= a.knobs.get(s) && got.margin >= a.knobs.get(m);
+            let c = &mut tally.entry(field.to_string()).or_default()[good as usize];
+            c.of += 1;
+            c.right += ok as u32;
+            c.wrong += (!ok && got.text.is_some()) as u32;
+            c.sure_right += (ok && sure) as u32;
+            c.sure_wrong += (!ok && got.text.is_some() && sure) as u32;
+            let read = got.text.as_deref().unwrap_or("-");
+            tsv += &format!(
+                "{key}\t{}\t{field}\t{truth}\t{read}\t{:.3}\t{:.3}\t{}\t{:.1}\t{:.1}\n",
+                good as u8, got.score, got.margin, got.by, got.span.0, got.span.1
+            );
+            detail.push(format!("{what:<14} {read:<18} score {:.2} margin {:.2} {}", got.score, got.margin, got.by));
+            if !ok {
+                wrong.push(format!(
+                    "{what}: read {read:?} ({:.2}, {:.2}{}), is {truth:?}",
+                    got.score,
+                    got.margin,
+                    if sure { ", SURE" } else { "" }
+                ));
+            }
+            ok || got.text.is_none()
+        };
+        let tr = &case.truth;
+        check(&format!("rock{star}"), false, &r.rock, &tr.rock, "rock".into());
+        check("mass", true, &r.mass, &tr.mass, "mass".into());
+        check("resistance", true, &r.resist, &tr.resist, "resist".into());
+        check("instability", true, &r.instab, &tr.instab, "instab".into());
+        check(&format!("difficulty{star}"), false, &r.difficulty, &tr.difficulty, "difficulty".into());
+        let mut bad_pcts = 0;
+        for (i, row) in tr.rows.iter().enumerate() {
+            let got = r.rows.get(i).unwrap_or(&[none.clone(), none.clone(), none.clone()]).clone();
+            bad_pcts += !check("row percent", true, &got[0], &row[0], format!("row{i} pct")) as u32;
+            check("row name", false, &got[1], &row[1], format!("row{i} name"));
+            check(&format!("quality{star}"), true, &got[2], &row[2], format!("row{i} quality"));
+        }
+        if r.rows.len() > tr.rows.len() {
+            wrong.push(format!("{} rows read, {} shown", r.rows.len(), tr.rows.len()));
+        }
+        // the cross-check a later layer makes: the rows add up to 100
+        // (99.9 and up: each is truncated)
+        let sum: Option<f32> = r
+            .rows
+            .iter()
+            .map(|row| row[0].text.as_ref().and_then(|t| t.trim_end_matches('%').parse::<f32>().ok()))
+            .sum();
+        pct_wrong += bad_pcts;
+        if sum.is_some_and(|s| (99.9..=100.005).contains(&s)) {
+            pct_unseen += bad_pcts;
         }
         whole += wrong.is_empty() as u32;
         if !wrong.is_empty() || a.verbose {
             println!(
-                "{key}  pose ({:.1}, {:.1}) [{:+.1}, {:+.1}] x{:.3} {:+.1}°  labels {label_score:.2} {comp_score:.2}  {:?}",
+                "{key}  pose ({:.1}, {:.1}) [{:+.1}, {:+.1}] x{:.3} {:+.1}°  labels {label_score:.2} {comp_score:.2}{}  {:?}",
                 pose.x,
                 pose.y,
-                pose.x - bx[0],
-                pose.y - bx[1],
+                pose.x - case.pose.x,
+                pose.y - case.pose.y,
                 pose.scale,
                 pose.angle,
-                v["conditions"].as_array().map(|c| c
-                    .iter()
-                    .filter_map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "))
-                .unwrap_or_default()
+                if good { "" } else { "  POSE?" },
+                case.note
             );
             for line in &wrong {
                 println!("    {line}");
             }
             if a.verbose {
-                for (what, text, score, margin) in &r.detail {
-                    println!("      {what:<14} {text:<18} score {score:.2} margin {margin:.2}");
+                for line in &detail {
+                    println!("      {line}");
                 }
             }
         }
@@ -811,11 +1215,50 @@ fn main() -> Result<()> {
             save(dir, &format!("{key}-value.png"), &value, 1.0)?;
             save(dir, &format!("{key}-ink.png"), &f.ink, 255.0)?;
             save(dir, &format!("{key}-shadow.png"), &f.shadow, 255.0)?;
+            // the digit lines' clear views, stacked in reading order
+            let (w, h) = (r.views.iter().map(|v| v.w).max().unwrap_or(1), r.views.iter().map(|v| v.h + 1).sum());
+            let mut all = Gray::new(w, h);
+            let mut y0 = 0;
+            for v in &r.views {
+                for y in 0..v.h {
+                    all.v[(y0 + y) * w..(y0 + y) * w + v.w].copy_from_slice(&v.v[y * v.w..(y + 1) * v.w]);
+                }
+                y0 += v.h + 1;
+            }
+            save(dir, &format!("{key}-clear.png"), &all, 255.0)?;
+
         }
     }
-    println!("\n{frames} frames, {whole} read whole");
-    for (field, (ok, of)) in &tally.fields {
-        println!("  {field:<12} {ok:>3}/{of:<3} {:.0} %", 100.0 * *ok as f32 / (*of).max(1) as f32);
+    if let Some(path) = &a.tsv {
+        std::fs::write(path, tsv)?;
+    }
+    println!("\n{frames} frames, {whole} read whole, {posed} with a good pose");
+    println!(
+        "  {:<13} {:>9} {:>5}   {:>9} {:>5}   wrong  sure&wrong   sure&right",
+        "", "all", "", "good pose", ""
+    );
+    let pc = |a: u32, b: u32| 100.0 * a as f32 / b.max(1) as f32;
+    for (field, [bad, good]) in &tally {
+        let mut all = *bad;
+        all.add(*good);
+        println!(
+            "  {field:<13} {:>4}/{:<4} {:>4.0}%   {:>4}/{:<4} {:>4.0}%   {:>5}  {:>3} ({:>3.0}%)   {:>4} ({:>3.0}%)",
+            all.right,
+            all.of,
+            pc(all.right, all.of),
+            good.right,
+            good.of,
+            pc(good.right, good.of),
+            all.wrong,
+            all.sure_wrong,
+            pc(all.sure_wrong, all.wrong),
+            all.sure_right,
+            pc(all.sure_right, all.right),
+        );
+    }
+    println!("  wrong row percentages: {pct_wrong}, of them {pct_unseen} in rows that still add up to 100");
+    if case_hearsay(&cases) {
+        println!("  * against another reader's unchecked reads");
     }
     let n = frames.max(1) as f32;
     println!(
@@ -823,5 +1266,17 @@ fn main() -> Result<()> {
         read_ms / n,
         register_ms / n
     );
+    println!(
+        "    patches and maps {:.1}, digits' first reads {:.1}, clear views {:.1}, second looks {:.1}, words {:.1}",
+        maps_ms / n,
+        parts_ms[0] / n,
+        parts_ms[1] / n,
+        parts_ms[2] / n,
+        parts_ms[3] / n
+    );
     Ok(())
+}
+
+fn case_hearsay(cases: &[Shot]) -> bool {
+    cases.iter().any(|c| c.truth.hearsay)
 }

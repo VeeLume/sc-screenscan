@@ -9,6 +9,8 @@
 //! (ink the candidate doesn't explain counts against it, so does clutter
 //! from a neighbour or a world marker over the band).
 
+use std::ops::Range;
+
 use super::font::{Font, Look, Style};
 use super::image::{Gray, Scorer, Stats, Template, row_dots};
 
@@ -34,9 +36,39 @@ struct Word {
 /// every rendering.
 const REFINED: usize = 4;
 
+/// How far from its first rendering's best place a word's other renderings
+/// are looked for, px (x, y): another phase or a few percent of size moves
+/// a word by a pixel or two, and sliding each over the whole band again
+/// was most of a panel's read time.
+const NEAR: (i64, i64) = (4, 2);
+
 /// The strings a band can show, rendered.
 pub struct Vocabulary {
     words: Vec<Word>,
+    /// How alike two words look, row-major: the NCC of their first
+    /// renderings at the alignment that suits them best.
+    alike: Vec<f32>,
+}
+
+/// How alike renderings `a` and `b` are: `b` drawn on an empty copy of
+/// `a`'s canvas, set left, centred and right, a couple of px around each.
+fn likeness(a: &Gray, b: &Gray) -> f32 {
+    // room for either to overhang the other
+    let (w, h) = (a.w.max(b.w) + 4, a.h.max(b.h) + 4);
+    let mut canvas = Gray::new(w, h);
+    for y in 0..a.h {
+        canvas.v[(y + 2) * w + 2..(y + 2) * w + 2 + a.w].copy_from_slice(&a.v[y * a.w..(y + 1) * a.w]);
+    }
+    let scorer = Scorer::new(&canvas);
+    let Some(whole) = Whole::new(&canvas, scorer.stats()) else {
+        return 0.0;
+    };
+    let slack = (w - b.w) as i64;
+    [2, slack / 2, slack - 2]
+        .into_iter()
+        .filter_map(|x| whole.best(&canvas, b, x - 2..x + 3, 0..i64::MAX))
+        .map(|m| m.0)
+        .fold(0.0, f32::max)
 }
 
 /// A band's best candidate.
@@ -53,6 +85,12 @@ pub struct WordMatch {
     /// The next best candidate and how much worse it scored; `None` for a
     /// vocabulary of one.
     pub runner_up: Option<(usize, f32)>,
+    /// How clearly it is this word and none other: the least, over the
+    /// others, of the score gap as a share of the most the two words'
+    /// looks allow (1 minus their likeness). `LARANITE (RAW)` and
+    /// `TARANITE (RAW)` can never be far apart in score and can still be
+    /// told apart for certain; 1: the rendering itself, 0: a toss-up.
+    pub margin: f32,
 }
 
 impl Vocabulary {
@@ -91,8 +129,18 @@ impl Vocabulary {
                     images,
                 }
             })
-            .collect();
-        Self { words }
+            .collect::<Vec<_>>();
+        let n = words.len();
+        let mut alike = vec![0.0; n * n];
+        for i in 0..n {
+            for j in i + 1..n {
+                if let (Some(a), Some(b)) = (words[i].images.first(), words[j].images.first()) {
+                    let l = likeness(a, b).max(likeness(b, a));
+                    (alike[i * n + j], alike[j * n + i]) = (l, l);
+                }
+            }
+        }
+        Self { words, alike }
     }
 
     pub fn len(&self) -> usize {
@@ -124,17 +172,25 @@ impl Vocabulary {
     ) -> Vec<(f32, usize, usize)> {
         let scorer = Scorer::new(band);
         let whole = Whole::new(band, scorer.stats());
-        let score = |img: &Gray| -> Option<(f32, usize, usize)> {
+        // around `at`, or everywhere
+        let score = |img: &Gray, at: Option<(usize, usize)>| -> Option<(f32, usize, usize)> {
             // a rendering larger than the band is compared by the part
             // that fits
             let t = img.crop(0, 0, band.w, band.h);
+            let (xs, ys) = match at {
+                Some((x, y)) => (
+                    x as i64 - NEAR.0..x as i64 + NEAR.0 + 1,
+                    y as i64 - NEAR.1..y as i64 + NEAR.1 + 1,
+                ),
+                None => (0..i64::MAX, 0..i64::MAX),
+            };
             match fit {
                 Fit::Window => {
                     let t = Template::new(&t)?;
-                    let m = scorer.best(&t, 0..i64::MAX, 0..i64::MAX, 0.0)?;
+                    let m = scorer.best(&t, xs, ys, 0.0)?;
                     Some((m.score, m.x, m.y))
                 }
-                Fit::Band => whole.as_ref()?.best(band, &t),
+                Fit::Band => whole.as_ref()?.best(band, &t, xs, ys),
             }
         };
         let better = |a: (f32, usize, usize), b: (f32, usize, usize)| if b.0 > a.0 { b } else { a };
@@ -144,14 +200,17 @@ impl Vocabulary {
             .enumerate()
             .map(|(i, w)| {
                 let first = w.images.first().filter(|_| keep(i));
-                first.and_then(score).map_or((0.0, 0, 0), |s| better((0.0, 0, 0), s))
+                first
+                    .and_then(|img| score(img, None))
+                    .map_or((0.0, 0, 0), |s| better((0.0, 0, 0), s))
             })
             .collect();
         let mut order: Vec<usize> = (0..out.len()).collect();
         order.sort_by(|&a, &b| out[b].0.total_cmp(&out[a].0));
         for &i in order.iter().take(REFINED).filter(|&&i| keep(i)) {
+            let at = (out[i].1, out[i].2);
             for img in self.words[i].images.iter().skip(1) {
-                if let Some(s) = score(img) {
+                if let Some(s) = score(img, Some(at)) {
                     out[i] = better(out[i], s);
                 }
             }
@@ -170,12 +229,18 @@ impl Vocabulary {
             .collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
         let (index, (score, x, y)) = *ranked.first()?;
+        let n = self.words.len();
+        let margin = ranked[1..]
+            .iter()
+            .map(|(i, s)| (score - s.0) / (1.0 - self.alike[index * n + i]).max(0.02))
+            .fold(1.0, f32::min);
         Some(WordMatch {
             index,
             score,
             x,
             y,
             runner_up: ranked.get(1).map(|(i, s)| (*i, score - s.0)),
+            margin,
         })
     }
 
@@ -203,9 +268,16 @@ impl Whole {
     }
 
     /// The best NCC of the band with `t` drawn on an empty band, over
-    /// every place `t` fits. Only the product with the band depends on the
-    /// place: the drawn band's own mean and spread don't.
-    fn best(&self, band: &Gray, t: &Gray) -> Option<(f32, usize, usize)> {
+    /// the places in `xs` x `ys` where `t` fits. Only the product with the
+    /// band depends on the place: the drawn band's own mean and spread
+    /// don't.
+    fn best(
+        &self,
+        band: &Gray,
+        t: &Gray,
+        xs: Range<i64>,
+        ys: Range<i64>,
+    ) -> Option<(f32, usize, usize)> {
         let n = band.v.len() as f64;
         let sum: f64 = t.v.iter().map(|&v| v as f64).sum();
         let spread = t.v.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() - sum * sum / n;
@@ -213,14 +285,19 @@ impl Whole {
             return None;
         }
         let k = (self.spread * spread).sqrt();
-        let mut dots = vec![0.0f32; band.w - t.w + 1];
+        let clip = |r: Range<i64>, max: usize| r.start.max(0) as usize..(r.end.max(0) as usize).min(max + 1);
+        let (xs, ys) = (clip(xs, band.w - t.w), clip(ys, band.h - t.h));
+        if xs.is_empty() {
+            return None;
+        }
+        let mut dots = vec![0.0f32; xs.len()];
         let mut best: Option<(f32, usize, usize)> = None;
-        for y in 0..=band.h - t.h {
-            row_dots(band, &t.v, t.w, t.h, 0, y, &mut dots);
-            for (x, &d) in dots.iter().enumerate() {
+        for y in ys {
+            row_dots(band, &t.v, t.w, t.h, xs.start, y, &mut dots);
+            for (i, &d) in dots.iter().enumerate() {
                 let v = ((d as f64 - self.mean * sum) / k) as f32;
                 if best.is_none_or(|b| v > b.0) {
-                    best = Some((v, x, y));
+                    best = Some((v, xs.start + i, y));
                 }
             }
         }
@@ -325,5 +402,47 @@ mod tests {
         // a flat band matches nothing
         let flat = v.best(&Gray::new(40, 13), Fit::Band).unwrap();
         assert_eq!(flat.score, 0.0);
+    }
+
+    #[test]
+    fn near_twins_are_told_apart_with_a_clear_margin() {
+        let v = vocabulary(&["BBBBA", "BBBBB", "1"]);
+        let m = v.best(&band("BBBBA", 48, (6, 3)), Fit::Band).unwrap();
+        assert_eq!(v.text(m.index), "BBBBA");
+        // most of the two words is the same ink: the scores are close, and
+        // still as far apart as the two can be
+        let (alt, gap) = m.runner_up.unwrap();
+        assert_eq!(v.text(alt), "BBBBB");
+        assert!(gap < 0.5, "{gap}");
+        assert!(m.margin > 0.9 && m.margin > gap, "{} {gap}", m.margin);
+        // a band between the two is a toss-up by either measure
+        let mut mid = band("BBBBA", 48, (6, 3));
+        let other = band("BBBBB", 48, (6, 3));
+        for (a, b) in mid.v.iter_mut().zip(&other.v) {
+            *a = (*a + b) / 2.0;
+        }
+        assert!(v.best(&mid, Fit::Band).unwrap().margin < 0.5);
+    }
+
+    #[test]
+    fn a_later_rendering_is_found_near_the_first_ones_place() {
+        // two sizes of each word; the band shows the second, far from
+        // the band's corner: it is only looked for around where the first
+        // fits best, and that is where it is
+        let sizes = [Style::new(16.0), Style::new(17.6)];
+        let v = Vocabulary::render(&toy::font(), &sizes, &Look::blurred(0.0), 1, ["AB", "BA"]);
+        let ink = toy::font().render("BA", &sizes[1]);
+        let mut b = Gray::new(80, ink.h + 9);
+        for y in 0..ink.h {
+            for x in 0..ink.w {
+                b.v[(y + 5) * 80 + x + 31] = ink.get(x, y);
+            }
+        }
+        for fit in [Fit::Window, Fit::Band] {
+            let m = v.best(&b, fit).unwrap();
+            assert_eq!(v.text(m.index), "BA");
+            assert!(m.score > 0.99, "{fit:?} {}", m.score);
+            assert!((m.x as i64 - 30).abs() <= 1 && (m.y as i64 - 4).abs() <= 1, "{m:?}");
+        }
     }
 }

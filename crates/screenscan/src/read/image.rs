@@ -213,6 +213,22 @@ pub enum Order {
     Bgra,
 }
 
+/// Which grey view of a pixel's three colours a patch is cut from.
+///
+/// The game's bloom drives coloured HUD text into saturation in its
+/// strongest channel first: there the glow fills a glyph's holes (a dotted
+/// 0 looks like an 8), while the weaker channels still show them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel {
+    /// The largest of the three: text of any colour stands out, and clips
+    /// first.
+    #[default]
+    Brightest,
+    Red,
+    Green,
+    Blue,
+}
+
 /// Where an element's own pixel grid lies on screen: local (0, 0) is at
 /// screen (`x`, `y`), one local pixel is `scale` screen pixels, and the
 /// grid is turned by `angle` degrees clockwise as seen on screen (y down).
@@ -312,12 +328,17 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// The brightest of the pixel's three colour channels, 0..255: HUD text
-    /// is near-saturated in at least one whatever its colour.
-    fn value(&self, x: usize, y: usize) -> f32 {
+    /// One grey value of the pixel's three colours, 0..255.
+    fn value_of(&self, x: usize, y: usize, channel: Channel) -> f32 {
         let i = y * self.stride + x * 4;
         let p = &self.bytes[i..i + 3];
-        p[0].max(p[1]).max(p[2]) as f32
+        let (first, last) = (p[0] as f32, p[2] as f32);
+        match (channel, self.order) {
+            (Channel::Brightest, _) => p[0].max(p[1]).max(p[2]) as f32,
+            (Channel::Green, _) => p[1] as f32,
+            (Channel::Red, Order::Rgba) | (Channel::Blue, Order::Bgra) => first,
+            (Channel::Red, Order::Bgra) | (Channel::Blue, Order::Rgba) => last,
+        }
     }
 
     /// The rect (x, y, w, h) of `pose`'s grid, one sample per local pixel
@@ -325,6 +346,11 @@ impl<'a> Frame<'a> {
     /// element's own scale. Outside the frame is 0. `w` and `h` round to
     /// whole samples; the first sample is at local (x, y).
     pub fn patch(&self, pose: &Pose, rect: [f32; 4]) -> Gray {
+        self.patch_of(pose, rect, Channel::Brightest)
+    }
+
+    /// [`Frame::patch`] of another grey view of the colours.
+    pub fn patch_of(&self, pose: &Pose, rect: [f32; 4], channel: Channel) -> Gray {
         let [l, t, w, h] = rect;
         let (w, h) = (w.round().max(0.0) as usize, h.round().max(0.0) as usize);
         let (sin, cos) = pose.angle.to_radians().sin_cos();
@@ -341,10 +367,10 @@ impl<'a> Frame<'a> {
                     let y0 = (sy as usize).min(self.height.saturating_sub(2));
                     let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
                     let (tx, ty) = (sx - x0 as f32, sy - y0 as f32);
-                    self.value(x0, y0) * (1.0 - tx) * (1.0 - ty)
-                        + self.value(x1, y0) * tx * (1.0 - ty)
-                        + self.value(x0, y1) * (1.0 - tx) * ty
-                        + self.value(x1, y1) * tx * ty
+                    self.value_of(x0, y0, channel) * (1.0 - tx) * (1.0 - ty)
+                        + self.value_of(x1, y0, channel) * tx * (1.0 - ty)
+                        + self.value_of(x0, y1, channel) * (1.0 - tx) * ty
+                        + self.value_of(x1, y1, channel) * tx * ty
                 } else {
                     0.0
                 });
@@ -417,6 +443,144 @@ impl Features {
             shadow: value.blackhat(p.close, p.gain),
         }
     }
+}
+
+/// How [`clear_view`] tells a view that shows a text's shape from one that
+/// clips or doesn't show it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClearParams {
+    /// The text's footprint: where the ink is at least `ink`; what is
+    /// behind it: where the ink is at most `off`.
+    pub ink: f32,
+    pub off: f32,
+    /// A channel clips when more than `clipped` of the footprint is at
+    /// `clip` (0..255) or above.
+    pub clip: f32,
+    pub clipped: f32,
+    /// How many channels must be unclipped for a view (1..=3). With two there is
+    /// a difference of channels, which drops what is behind the text; one
+    /// alone (near-white text) has only its opening against that, and
+    /// over a bright textured rock it is a worse witness than the ink.
+    pub channels: usize,
+    /// A view shows the text when its peak stands at least this far
+    /// (0..255) over the background, and half of the footprint stands at
+    /// least `filled` of that: a bright thing behind one end of the line
+    /// has a peak too, and leaves the rest of the footprint dark.
+    pub contrast: f32,
+    pub filled: f32,
+    /// The background of a single channel: an opening over this many px,
+    /// as for the ink.
+    pub open: usize,
+    /// The view is 0 up to this share of the way from the background to
+    /// the text's peak: keeps the texture behind the HUD out.
+    pub lo: f32,
+}
+
+impl Default for ClearParams {
+    fn default() -> Self {
+        Self {
+            ink: 0.5,
+            off: 0.05,
+            clip: 250.0,
+            clipped: 0.1,
+            channels: 1,
+            contrast: 20.0,
+            filled: 0.25,
+            open: 21,
+            lo: 0.15,
+        }
+    }
+}
+
+/// A text band as its unclipped colour channels show it, 0 (background)
+/// to 1 (the text's peak): linear in the glyphs' coverage, so their holes
+/// are open where the brightest channel's bloom has filled them.
+///
+/// The candidates are each unclipped channel over its local background,
+/// and each difference of two of them: the HUD adds its colour to what is
+/// behind it, and what is behind it (rock, snow, sky) is near grey, so a
+/// difference of channels keeps the text and drops the texture. The one
+/// whose text stands highest over what is left of the background is the
+/// view.
+///
+/// `channels`: the band's red, green and blue ([`Frame::patch_of`]);
+/// `ink`: its ink map, which says where the text is; `cols`: the columns
+/// the text is in (a neighbour's text in the band is not this text's
+/// colour). `None` when no channel shows the text without clipping: white
+/// text, or none.
+pub fn clear_view(
+    channels: [&Gray; 3],
+    ink: &Gray,
+    cols: Range<usize>,
+    p: &ClearParams,
+) -> Option<Gray> {
+    let (w, h) = (ink.w, ink.h);
+    if channels.iter().any(|c| (c.w, c.h) != (w, h)) {
+        return None;
+    }
+    let cols = cols.start.min(w)..cols.end.min(w);
+    let inside = |keep: &dyn Fn(f32) -> bool| -> Vec<usize> {
+        (0..h)
+            .flat_map(|y| cols.clone().map(move |x| y * w + x))
+            .filter(|&i| keep(ink.v[i]))
+            .collect()
+    };
+    let (text, behind) = (inside(&|v| v >= p.ink), inside(&|v| v <= p.off));
+    if text.len() < 8 || behind.len() < 8 {
+        return None;
+    }
+    let clear: Vec<&Gray> = channels
+        .into_iter()
+        .filter(|c| {
+            let clipped = text.iter().filter(|&&i| c.v[i] >= p.clip).count();
+            clipped as f32 <= p.clipped * text.len() as f32
+        })
+        .collect();
+    if clear.len() < p.channels {
+        return None;
+    }
+    // `of`'s values at `at`, highest first
+    let sorted = |of: &Gray, at: &[usize]| {
+        let mut v: Vec<f32> = at.iter().map(|&i| of.v[i]).collect();
+        v.sort_by(|a, b| b.total_cmp(a));
+        v
+    };
+    let mut best: Option<(f32, f32, Gray)> = None;
+    let mut offer = |over: Gray| {
+        // the peak: the footprint's brightest tenth (stroke centres; the
+        // rest of it is glow), against the brightest tenth of what is left
+        // behind the text
+        let on = sorted(&over, &text);
+        let (peak, half) = (on[on.len() / 10], on[on.len() / 2]);
+        let rest = sorted(&over, &behind)[behind.len() / 10].max(0.02 * peak);
+        let shows = peak >= p.contrast && half >= p.filled * peak;
+        if shows && best.as_ref().is_none_or(|b| peak / rest > b.0) {
+            best = Some((peak / rest, peak, over));
+        }
+    };
+    for (i, a) in clear.iter().enumerate() {
+        let bg = a.min_filter(p.open).max_filter(p.open);
+        let mut over = (*a).clone();
+        for (v, b) in over.v.iter_mut().zip(&bg.v) {
+            *v = (*v - b).max(0.0);
+        }
+        offer(over);
+        for b in clear.iter().skip(i + 1) {
+            // the difference is flat behind the text: its median there is
+            // the background
+            let mut d = Gray::new(w, h);
+            for (o, (x, y)) in d.v.iter_mut().zip(a.v.iter().zip(&b.v)) {
+                *o = x - y;
+            }
+            let mut m: Vec<f32> = behind.iter().map(|&i| d.v[i]).collect();
+            m.sort_by(f32::total_cmp);
+            let mid = m[m.len() / 2];
+            offer(d.map(|v| (v - mid).max(0.0)));
+            offer(d.map(|v| (mid - v).max(0.0)));
+        }
+    }
+    let (_, peak, over) = best?;
+    Some(over.map(|v| ((v / peak - p.lo) / (1.0 - p.lo)).clamp(0.0, 1.0)))
 }
 
 // ── NCC ─────────────────────────────────────────────────────────────────────
@@ -891,5 +1055,92 @@ pub(crate) mod tests {
         assert_eq!(Scorer::new(&flat).best(&t, 0..30, 0..20, 0.0).unwrap().score, 0.0);
         // a floor above every window's spread: all 0
         assert!(s.map(&t, 1e9).v.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn a_patch_of_one_channel_reads_it_in_either_byte_order() {
+        let bytes = [10, 20, 30, 255, 60, 50, 40, 255];
+        let whole = [0.0, 0.0, 2.0, 1.0];
+        let of = |f: &Frame, c| f.patch_of(&Pose::at(0.0, 0.0), whole, c).v;
+        let rgba = Frame::rgba(&bytes, 2, 1).unwrap();
+        assert_eq!(of(&rgba, Channel::Red), [10.0, 60.0]);
+        assert_eq!(of(&rgba, Channel::Green), [20.0, 50.0]);
+        assert_eq!(of(&rgba, Channel::Blue), [30.0, 40.0]);
+        assert_eq!(of(&rgba, Channel::Brightest), [30.0, 60.0]);
+        let bgra = Frame::bgra(&bytes, 2, 1).unwrap();
+        assert_eq!(of(&bgra, Channel::Red), [30.0, 40.0]);
+        assert_eq!(of(&bgra, Channel::Blue), [10.0, 60.0]);
+    }
+
+    /// A 40x24 band with a ring (a glyph with a counter) at its middle:
+    /// coverage 0..1, and where its bloom has filled the hole.
+    fn ring() -> (Gray, Gray) {
+        let mut cover = Gray::new(40, 24);
+        let mut filled = Gray::new(40, 24);
+        for y in 0..24 {
+            for x in 0..40 {
+                let r = ((x as f32 - 20.0).powi(2) + (y as f32 - 12.0).powi(2)).sqrt();
+                cover.v[y * 40 + x] = (1.5 - (r - 6.0).abs()).clamp(0.0, 1.0);
+                filled.v[y * 40 + x] = (7.5 - r).clamp(0.0, 1.0);
+            }
+        }
+        (cover, filled)
+    }
+
+    #[test]
+    fn a_clear_view_shows_the_hole_a_clipped_channel_has_filled() {
+        let (cover, filled) = ring();
+        // orange text on a grey texture: red clips and blooms into the
+        // hole, green carries the stroke, blue next to nothing
+        let rock = noise(40, 24, 7).map(|v| 30.0 + 60.0 * v);
+        let on = |gain: f32, of: &Gray| {
+            let mut c = rock.clone();
+            for (v, k) in c.v.iter_mut().zip(&of.v) {
+                *v = (*v + gain * k).min(255.0);
+            }
+            c
+        };
+        let (r, g, b) = (on(400.0, &filled), on(120.0, &cover), on(10.0, &cover));
+        let p = ClearParams { open: 9, ..ClearParams::default() };
+        let view = clear_view([&r, &g, &b], &filled, 0..40, &p).unwrap();
+        // the hole is open, the stroke is there, the rock is gone
+        assert!(view.get(20, 12) < 0.1, "{}", view.get(20, 12));
+        assert!(view.get(26, 12) > 0.8, "{}", view.get(26, 12));
+        let behind = (0..24).map(|y| view.get(3, y)).fold(0.0, f32::max);
+        assert!(behind < 0.1, "{behind}");
+        // a neighbour's columns are not asked: outside `cols` there is no
+        // footprint, and too little of one is no view
+        assert!(clear_view([&r, &g, &b], &filled, 0..10, &p).is_none());
+    }
+
+    #[test]
+    fn white_text_and_a_view_of_something_else_are_no_clear_view() {
+        let (cover, filled) = ring();
+        let flat = Gray::new(40, 24).map(|_| 20.0);
+        let lit = |gain: f32, of: &Gray| {
+            let mut c = flat.clone();
+            for (v, k) in c.v.iter_mut().zip(&of.v) {
+                *v = (*v + gain * k).min(255.0);
+            }
+            c
+        };
+        let p = ClearParams { open: 9, ..ClearParams::default() };
+        // white: every channel clips
+        let w = lit(400.0, &filled);
+        assert!(clear_view([&w, &w, &w], &filled, 0..40, &p).is_none());
+        // too faint to tell from noise
+        let (r, faint) = (lit(400.0, &filled), lit(5.0, &cover));
+        assert!(clear_view([&r, &faint, &faint], &filled, 0..40, &p).is_none());
+        // the unclipped channels show a small bright thing inside the
+        // footprint, not the text: most of the footprint is empty there
+        let mut speck = flat.clone();
+        for y in 10..13 {
+            for x in 25..28 {
+                speck.v[y * 40 + x] = 200.0;
+            }
+        }
+        assert!(clear_view([&r, &speck, &speck], &filled, 0..40, &p).is_none());
+        // sizes that disagree are no view either
+        assert!(clear_view([&r, &Gray::new(4, 4), &speck], &filled, 0..40, &p).is_none());
     }
 }

@@ -9,11 +9,16 @@
 //! - [`glyph`]: a line of text read from a band by a grammar, glyph
 //!   templates rendered from the font and placed by dynamic programming.
 //! - [`words`]: a band matched against a closed list of strings.
+//! - [`register`]: where the located HUD really is in a frame, from its
+//!   fixed texts; the pose each reader samples its element with.
 //!
 //! An element's rect comes from the locate layer; its font, size, spacing
 //! and number format are plain arguments here.
 
+pub mod arc;
 pub mod font;
+pub mod gauge;
 pub mod glyph;
 pub mod image;
+pub mod register;
 pub mod words;
