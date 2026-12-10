@@ -16,7 +16,7 @@ use std::path::Path;
 use sc_holotable::asset::{
     AssetConfig, AssetData, AssetSource, Datacore, FontConfig, Guid, RecordCollection,
 };
-use sc_holotable::install::discover_primary;
+use sc_holotable::install::{Installation, discover_primary};
 use sc_holotable::items::Items;
 use sc_holotable::manufacturers::Manufacturers;
 use sc_holotable::ui::{
@@ -638,12 +638,12 @@ impl Hud {
     /// The HUD of the ship whose record name is `ship` (`DRAK_Golem`), from
     /// the primary install; cached in `cache` per build and ship. The first
     /// cook of a build parses the DataCore, the ship's hull and its
-    /// loadout: a minute or two.
+    /// loadout: a minute or two. An app that has the install and the
+    /// parsed DataCore already calls [`Hud::cook_from`] instead.
     pub fn cook(ship: &str, cache: &Path) -> Result<Self, Error> {
         let game = |what: &str, e: &dyn std::fmt::Display| Error::GameData(format!("{what}: {e}"));
         let install = discover_primary().map_err(|e| game("finding the install", &e))?;
-        let build = format!("{}-{}", install.channel, install.manifest.version);
-        let key = format!("{build}-{ship}").replace(
+        let key = format!("{}-{ship}", build_of(&install)).replace(
             |c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-',
             "_",
         );
@@ -661,6 +661,44 @@ impl Hud {
             .map_err(|e| game("extracting", &e))?;
         let datacore =
             Datacore::parse(&assets, &data).map_err(|e| game("parsing the DataCore", &e))?;
+        let hud = Self::cook_from(&install, &assets, &datacore, ship)?;
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(cache)?;
+            std::fs::write(&file, serde_json::to_vec(&hud)?)
+        };
+        write().map_err(|e| game(&format!("writing {}", file.display()), &e))?;
+        Ok(hud)
+    }
+
+    /// The HUD of the ship whose record name is `ship` (`DRAK_Golem`), from
+    /// game data the caller has already opened: [`Hud::cook`] without the
+    /// install discovery, the parse and the cache, for an app that chose
+    /// the install and parsed its DataCore itself.
+    ///
+    /// The caller passes the install (its channel and build version name
+    /// [`Hud::build`]), that install's `Data.p4k` as an [`AssetSource`]
+    /// and the [`Datacore`] parsed from it. The three must be of one
+    /// build: nothing here can tell them apart. The result is the value
+    /// [`Hud::cook`] would cache for that build; caching it is the
+    /// caller's (it serialises with serde).
+    ///
+    /// It touches no file of its own: everything beyond the DataCore is
+    /// read from `assets` (the hull's geometry, the seats' skeletons and
+    /// clips, the font map).
+    ///
+    /// Stack: it runs sc-holotable's record builders (items, vehicles,
+    /// visuals, UI canvases) over `datacore`, whose generated decoders are
+    /// deep. The workbench runs it on a release build's main thread; an
+    /// app that runs those builders on a big-stack thread for that reason
+    /// calls this there too.
+    pub fn cook_from(
+        install: &Installation,
+        assets: &AssetSource,
+        datacore: &Datacore,
+        ship: &str,
+    ) -> Result<Self, Error> {
+        let game = |what: &str, e: &dyn std::fmt::Display| Error::GameData(format!("{what}: {e}"));
+        let build = build_of(install);
         let names: HashMap<Guid, String> = datacore
             .db()
             .all_records()
@@ -669,12 +707,12 @@ impl Hud {
         let name = |g: &Guid| names.get(g).cloned().unwrap_or_default();
 
         let items = Items::build(datacore.records());
-        let containers = PortContainers::build(&datacore, &assets);
-        let vehicles = Vehicles::build(&datacore, &items, &containers, &assets);
-        let visuals = Visuals::build(&datacore, &items);
-        let paths = GeometryPaths::build(&datacore);
+        let containers = PortContainers::build(datacore, assets);
+        let vehicles = Vehicles::build(datacore, &items, &containers, assets);
+        let visuals = Visuals::build(datacore, &items);
+        let paths = GeometryPaths::build(datacore);
         let canvases = Canvases::build(datacore.records());
-        let displays = Displays::build(&datacore);
+        let displays = Displays::build(datacore);
         let fonts = FontStyles::build(datacore.records());
         let fields = TextFields::build(datacore.records());
         let styles = Styles::build(datacore.records());
@@ -700,7 +738,7 @@ impl Hud {
             })
             .unwrap_or_default();
         let hull = HullGeometry::read(
-            &assets,
+            assets,
             vehicle,
             &vehicle.stock,
             &vehicles,
@@ -815,7 +853,7 @@ impl Hud {
         // can't read leaves its eyes out.
         let pilots: Vec<(Body, Pilot)> = [Body::Female, Body::Male]
             .into_iter()
-            .filter_map(|b| Some((b, Pilot::read(&assets, b.data())?)))
+            .filter_map(|b| Some((b, Pilot::read(assets, b.data())?)))
             .collect();
         let seats = hull
             .placements
@@ -825,7 +863,7 @@ impl Hud {
                 let eyes = pilots
                     .iter()
                     .filter_map(|(body, pilot)| {
-                        let e = pilot.eye(&assets, p, &visuals)?;
+                        let e = pilot.eye(assets, p, &visuals)?;
                         Some(SeatEye {
                             body: *body,
                             position: e.position,
@@ -849,22 +887,22 @@ impl Hud {
                 })
             })
             .collect();
-        let hud = Hud {
+        Ok(Hud {
             ship: ship.to_string(),
             build,
             font_movie: FontConfig::MOVIE_PATH.to_string(),
             cards,
             seats,
-            fov_limits: FovLimits::build(&datacore).map(|l| l.vertical),
+            fov_limits: FovLimits::build(datacore).map(|l| l.vertical),
             palette,
-        };
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(cache)?;
-            std::fs::write(&file, serde_json::to_vec(&hud)?)
-        };
-        write().map_err(|e| game(&format!("writing {}", file.display()), &e))?;
-        Ok(hud)
+        })
     }
+}
+
+/// [`Hud::build`] for `install`: one place, so the cache key [`Hud::cook`]
+/// looks up and the value [`Hud::cook_from`] stores can't drift apart.
+fn build_of(install: &Installation) -> String {
+    format!("{}-{}", install.channel, install.manifest.version)
 }
 
 #[cfg(test)]

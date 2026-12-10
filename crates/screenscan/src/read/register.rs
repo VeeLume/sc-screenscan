@@ -80,16 +80,26 @@ pub fn texts_from<'k>(
         })
         .and_then(|f| std::fs::read(f).ok())
         .and_then(|b| LocaleMap::parse_utf8_bom(&b).ok());
-    Ok(keys
-        .into_iter()
+    Ok(texts_in(&base, loose.as_ref(), keys))
+}
+
+/// [`texts_from`] for a caller that has the texts parsed already: `base`
+/// is the archive's English `global.ini`, `loose` the loose one beside the
+/// archive when the install has one (it wins, as in the game). Reads no
+/// file.
+pub fn texts_in<'k>(
+    base: &LocaleMap,
+    loose: Option<&LocaleMap>,
+    keys: impl IntoIterator<Item = &'k str>,
+) -> HashMap<String, String> {
+    keys.into_iter()
         .filter_map(|k| {
             let text = loose
-                .as_ref()
                 .and_then(|l| l.resolve_name(k))
                 .or_else(|| base.resolve_name(k))?;
             Some((k.to_string(), text.to_string()))
         })
-        .collect())
+        .collect()
 }
 
 // ── Labels ──────────────────────────────────────────────────────────────────

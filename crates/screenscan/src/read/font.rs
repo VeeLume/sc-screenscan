@@ -83,8 +83,15 @@ impl Fonts {
 
     /// From the `Data.p4k` at `p4k`.
     pub fn load_from(p4k: &Path) -> Result<Self, Error> {
+        let assets = AssetSource::open(p4k)
+            .map_err(|e| Error::GameData(format!("opening Data.p4k: {e}")))?;
+        Self::from_assets(&assets)
+    }
+
+    /// From a `Data.p4k` the caller has open: the font movie and
+    /// `FontConfig.xml` are read from `assets`, nothing else.
+    pub fn from_assets(assets: &AssetSource) -> Result<Self, Error> {
         let game = |what: &str, e: &dyn std::fmt::Display| Error::GameData(format!("{what}: {e}"));
-        let assets = AssetSource::open(p4k).map_err(|e| game("opening Data.p4k", &e))?;
         let movie = assets
             .read(FontConfig::MOVIE_PATH)
             .map_err(|e| game(FontConfig::MOVIE_PATH, &e))?;
