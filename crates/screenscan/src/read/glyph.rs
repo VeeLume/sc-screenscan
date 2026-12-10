@@ -110,6 +110,32 @@ impl Grammar {
         Self::new(text.chars().map(|c| Slot::new(&c.to_string(), 1, 1)).collect())
     }
 
+    /// Whether every slot is one fixed glyph: a [`literal`](Self::literal).
+    pub fn is_literal(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|s| s.min == 1 && s.max == 1 && s.chars.chars().count() == 1)
+    }
+
+    /// The same line with every slot that fixes a digit open to every
+    /// digit: what a literal's glyphs are told apart from. Within its own
+    /// grammar a literal's glyph has no rival, so its margin is 1 however
+    /// poorly it matches.
+    pub fn freed(&self) -> Self {
+        let slots = self
+            .slots
+            .iter()
+            .map(|s| match s.chars.chars().all(|c| c.is_ascii_digit()) {
+                true => Slot::new("0123456789", s.min, s.max),
+                false => s.clone(),
+            })
+            .collect();
+        Self {
+            slots,
+            ..self.clone()
+        }
+    }
+
     /// Whether `ch` may be the glyph at `index` of the `count` in `slot`.
     fn allows(&self, slot: usize, index: usize, count: usize, ch: char) -> bool {
         let lead = slot == 0 && index == 0 && count > 1 && ch == '0';
@@ -1120,6 +1146,22 @@ mod tests {
         // pens step by the face's advances: 6 px, 4 after the point
         let pens: Vec<f32> = read.glyphs.iter().map(|g| g.x - read.glyphs[0].x).collect();
         assert_eq!(pens, vec![0.0, 6.0, 12.0, 16.0, 22.0, 28.0]);
+    }
+
+    #[test]
+    fn a_literal_freed_has_rivals_for_its_digits() {
+        let literal = Grammar::literal("10%");
+        assert!(literal.is_literal());
+        let freed = literal.freed();
+        assert!(!freed.is_literal());
+        assert_eq!(freed.slots[2], Slot::new("%", 1, 1));
+        let b = band("10%", 30, (2.0, 1.0));
+        // alone the literal's 0 has no rival; freed, the 8 is one
+        let alone = read_line(&b, &set(ALL), &literal, &params()).unwrap();
+        assert_eq!(alone.margin(), 1.0);
+        let told = read_line(&b, &set(ALL), &freed, &params()).unwrap();
+        assert_eq!(told.text, "10%");
+        assert!(told.margin() < 1.0, "{}", told.margin());
     }
 
     #[test]

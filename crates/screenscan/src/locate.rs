@@ -131,9 +131,11 @@ impl Body {
 }
 
 impl Seat {
-    /// Whether this is a pilot seat (by its port name).
+    /// Whether this is a pilot seat (by its port name): a ground vehicle's
+    /// driver seat (the ROC's `hardpoint_seat_driver`) is its pilot's.
     pub fn is_pilot(&self) -> bool {
-        self.port.to_ascii_lowercase().contains("seat_pilot")
+        let port = self.port.to_ascii_lowercase();
+        port.contains("seat_pilot") || port.contains("seat_driver")
     }
 
     /// The camera position of `body` seated here at `vertical_fov`
@@ -429,6 +431,33 @@ impl<'a> Located<'a> {
             .iter()
             .filter(move |p| p.element.key.as_deref() == Some(key))
     }
+
+    /// What the seat sees of a ship that has a HUD card per seat (the
+    /// MOLE's pilot and copilot cards host the same dashboard): of the
+    /// cards that place `id`, only the one that places it nearest the
+    /// middle of a `viewport` px screen, with every card that hosts
+    /// another canvas. Unchanged for a ship with one such card.
+    pub fn seat_copy<'i>(&self, id: impl Into<ElementId<'i>>, viewport: [f32; 2]) -> Self {
+        let id = id.into();
+        let off = |p: &OnScreen| {
+            let r = p.rect;
+            (r.x + r.w / 2.0 - viewport[0] / 2.0).hypot(r.y + r.h / 2.0 - viewport[1] / 2.0)
+        };
+        let Some(card) = self
+            .rows(id)
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+            .map(|p| p.card)
+        else {
+            return self.clone();
+        };
+        Self(
+            self.0
+                .iter()
+                .filter(|p| std::ptr::eq(p.card, card) || p.card.canvas != card.canvas)
+                .copied()
+                .collect(),
+        )
+    }
 }
 
 impl<'a> std::ops::Deref for Located<'a> {
@@ -641,18 +670,36 @@ impl Hud {
     /// loadout: a minute or two. An app that has the install and the
     /// parsed DataCore already calls [`Hud::cook_from`] instead.
     pub fn cook(ship: &str, cache: &Path) -> Result<Self, Error> {
+        Self::cook_each(&[ship], cache)?
+            .pop()
+            .unwrap_or_else(|| Err(Error::NoHud(format!("{ship}: not cooked"))))
+    }
+
+    /// [`Hud::cook`] for several ships, one result per ship in order: the
+    /// DataCore is parsed once, and only when one of them is not cached.
+    /// The outer error is the install's or the parse's; a ship that does
+    /// not cook gets its own.
+    pub fn cook_each(ships: &[&str], cache: &Path) -> Result<Vec<Result<Self, Error>>, Error> {
         let game = |what: &str, e: &dyn std::fmt::Display| Error::GameData(format!("{what}: {e}"));
         let install = discover_primary().map_err(|e| game("finding the install", &e))?;
-        let key = format!("{}-{ship}", build_of(&install)).replace(
-            |c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-',
-            "_",
-        );
-        let file = cache.join(format!("hud{COOK}-{key}.json"));
-        if let Some(hud) = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Hud>(&b).ok())
-        {
-            return Ok(hud);
+        let file = |ship: &str| {
+            let key = format!("{}-{ship}", build_of(&install)).replace(
+                |c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-',
+                "_",
+            );
+            cache.join(format!("hud{COOK}-{key}.json"))
+        };
+        let mut out: Vec<Option<Result<Self, Error>>> = ships
+            .iter()
+            .map(|ship| {
+                std::fs::read(file(ship))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Hud>(&b).ok())
+                    .map(Ok)
+            })
+            .collect();
+        if out.iter().all(Option::is_some) {
+            return Ok(out.into_iter().flatten().collect());
         }
 
         let assets =
@@ -661,13 +708,22 @@ impl Hud {
             .map_err(|e| game("extracting", &e))?;
         let datacore =
             Datacore::parse(&assets, &data).map_err(|e| game("parsing the DataCore", &e))?;
-        let hud = Self::cook_from(&install, &assets, &datacore, ship)?;
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(cache)?;
-            std::fs::write(&file, serde_json::to_vec(&hud)?)
-        };
-        write().map_err(|e| game(&format!("writing {}", file.display()), &e))?;
-        Ok(hud)
+        for (ship, slot) in ships.iter().zip(&mut out) {
+            if slot.is_some() {
+                continue;
+            }
+            let hud = Self::cook_from(&install, &assets, &datacore, ship).and_then(|hud| {
+                let path = file(ship);
+                let write = || -> std::io::Result<()> {
+                    std::fs::create_dir_all(cache)?;
+                    std::fs::write(&path, serde_json::to_vec(&hud)?)
+                };
+                write().map_err(|e| game(&format!("writing {}", path.display()), &e))?;
+                Ok(hud)
+            });
+            *slot = Some(hud);
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// The HUD of the ship whose record name is `ship` (`DRAK_Golem`), from
@@ -724,7 +780,24 @@ impl Hud {
         let (_, vehicle) = vehicles
             .iter()
             .find(|(g, _)| name(g) == ship)
-            .ok_or_else(|| Error::NoHud(format!("no vehicle {ship} in {build}")))?;
+            .ok_or_else(|| {
+                // the record names that share the name's last word, so a
+                // caller guessing a name sees what the build calls it
+                let word = ship.rsplit('_').next().unwrap_or(ship).to_ascii_lowercase();
+                let mut near: Vec<String> = vehicles
+                    .iter()
+                    .map(|(g, _)| name(g))
+                    .filter(|n| n.to_ascii_lowercase().contains(&word))
+                    .collect();
+                near.sort();
+                near.dedup();
+                near.truncate(16);
+                let near = match near.is_empty() {
+                    true => String::new(),
+                    false => format!("; similar: {}", near.join(", ")),
+                };
+                Error::NoHud(format!("no vehicle {ship} in {build}{near}"))
+            })?;
         // A ship's text fields are styled under its maker's brand.
         let brand = vehicle
             .manufacturer
@@ -1037,6 +1110,38 @@ mod tests {
         assert_eq!(placed.by_key("@label").count(), 1);
         assert_eq!(placed.find(id).map(|p| p.row), Some(0));
         assert_eq!(placed.rows(id).count(), 3);
+    }
+
+    #[test]
+    fn a_seat_reads_its_own_copy_of_a_card() {
+        let mut hud = hud();
+        // another seat's copy of the dashboard, a metre to the right, and
+        // a card of another canvas beside
+        let mut copy = hud.cards[0].clone();
+        copy.origin[0] += 1.0;
+        let mut other = hud.cards[0].clone();
+        other.canvas = "Generic".into();
+        hud.cards.insert(0, copy);
+        hud.cards.push(other);
+        let id = ElementId {
+            canvas: "Panel",
+            path: "Label",
+        };
+        let placed = hud.locate(&view());
+        assert_eq!(placed.rows(id).count(), 3);
+        let seen = placed.seat_copy(id, view().viewport);
+        let cards: Vec<&str> = seen.rows(id).map(|p| p.card.canvas.as_str()).collect();
+        assert_eq!(cards, ["Dashboard", "Generic"]);
+        // the copy straight ahead, not the first one
+        assert!(seen.rows(id).all(|p| p.rect.x < 500.0));
+        // one card: nothing to choose
+        let one = hud.cards[1..2].to_vec();
+        let single = Hud {
+            cards: one,
+            ..hud.clone()
+        };
+        let placed = single.locate(&view());
+        assert_eq!(placed.seat_copy(id, view().viewport).len(), placed.len());
     }
 
     #[test]

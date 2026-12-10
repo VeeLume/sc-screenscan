@@ -166,6 +166,16 @@ impl Session {
     pub fn view(&self) -> ViewArgs {
         self.view
     }
+
+    /// The install's HUD faces.
+    pub fn fonts(&self) -> &Fonts {
+        &self.fonts
+    }
+
+    /// The install's texts of the HUD's keys.
+    pub fn texts(&self) -> &HashMap<String, String> {
+        &self.texts
+    }
 }
 
 /// `img` shrunk by `k` (0 < k ≤ 1) as a screen of that size would show

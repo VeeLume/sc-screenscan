@@ -126,6 +126,14 @@ impl Fonts {
     /// Every face named `name` (a face name or an alias), in the movie's
     /// order. The movie holds two faces called `Audimat Mono`, a regular
     /// and a bold one ([`Font::bold`]).
+    ///
+    /// The map names some faces by family and weight (`Outfit Regular`,
+    /// `Orbitron Medium`, `Barlow Condensed Bold`) where the movie names
+    /// them by family alone and flags the bold one (`Outfit`, `Outfit`
+    /// bold): a name no face has is looked up as the longest family it
+    /// starts with, the faces of its weight first, the bold one for a
+    /// bold weight. Two faces of one family and flags (`Orbitron`'s light
+    /// and medium) are not told apart: the movie's first is taken.
     pub fn faces(&self, name: &str) -> impl Iterator<Item = &Font> + use<'_> {
         let face = self
             .aliases
@@ -133,7 +141,29 @@ impl Fonts {
             .find(|(a, _)| a == name)
             .map_or(name, |(_, f)| f.as_str())
             .to_string();
-        self.faces.iter().filter(move |f| f.name == face)
+        let exact = self.faces.iter().any(|f| f.name == face);
+        let family = match exact {
+            true => None,
+            false => self
+                .faces
+                .iter()
+                .map(|f| f.name.as_str())
+                .filter(|n| {
+                    face.strip_prefix(n)
+                        .is_some_and(|rest| rest.starts_with(' '))
+                })
+                .max_by_key(|n| n.len())
+                .map(str::to_string),
+        };
+        let bold = ["Bold", "Heavy", "Black"]
+            .iter()
+            .any(|w| face.rsplit(' ').next() == Some(*w));
+        let of_family = |f: &&Font| family.as_deref() == Some(f.name.as_str());
+        let weighted = self.faces.iter().filter(of_family).any(|f| f.bold == bold);
+        self.faces.iter().filter(move |f| match &family {
+            None => f.name == face,
+            Some(n) => f.name == *n && (!weighted || f.bold == bold),
+        })
     }
 
     /// Every face's name.
@@ -752,6 +782,46 @@ mod tests {
         assert_eq!(fat.get(0, 0), 0.0);
         // no blur, no ramp: the coverage itself
         assert_eq!(Look::blurred(0.0).apply(&dot).v, dot.v);
+    }
+
+    #[test]
+    fn a_face_the_movie_names_by_family_is_found_by_its_weight() {
+        let face = |name: &str, bold: bool| Font {
+            name: name.into(),
+            bold,
+            ..toy::font()
+        };
+        let fonts = Fonts {
+            faces: vec![
+                face("Outfit", false),
+                face("Outfit", true),
+                face("Barlow Condensed", false),
+                face("Barlow Condensed SemiBold", false),
+                face("Blender Pro Bold", true),
+            ],
+            aliases: vec![("$OutfitBold".into(), "Outfit Bold".into())],
+        };
+        let found = |n: &str| -> Vec<(String, bool)> {
+            fonts.faces(n).map(|f| (f.name.clone(), f.bold)).collect()
+        };
+        assert_eq!(found("Outfit Regular"), [("Outfit".to_string(), false)]);
+        assert_eq!(found("$OutfitBold"), [("Outfit".to_string(), true)]);
+        // no bold face of the family: the family's
+        assert_eq!(
+            found("Barlow Condensed Bold"),
+            [("Barlow Condensed".to_string(), false)]
+        );
+        assert_eq!(
+            found("Barlow Condensed SemiBold"),
+            [("Barlow Condensed SemiBold".to_string(), false)]
+        );
+        // an exact name stays exact, a name of no family finds nothing
+        assert_eq!(
+            found("Blender Pro Bold"),
+            [("Blender Pro Bold".to_string(), true)]
+        );
+        assert!(found("Blender Pro Book").is_empty());
+        assert!(found("Orbitron Medium").is_empty());
     }
 
     #[test]

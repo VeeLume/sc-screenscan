@@ -970,7 +970,8 @@ impl<'h> ScanReader<'h> {
         names: &Names,
         policy: Policy,
     ) -> Result<Self, Error> {
-        let located = hud.locate(view);
+        // another seat's copy of the panel is not the one read
+        let located = hud.locate(view).seat_copy(Mining::Mass, view.viewport);
         let mut b = Build {
             hud,
             fonts,
@@ -1422,8 +1423,21 @@ impl<'h> ScanReader<'h> {
             && verdict
                 .as_ref()
                 .is_some_and(|v| v.unanimous && v.heard.iter().all(|h| *h) && v.heard.len() > 1);
+        // a literal (quality 1000, 100%) is as sure as its glyphs are clear
+        // of the digits that could stand there: on small text a three-digit
+        // value with a stray mark beside it reads as the literal, and well
+        let rival = f.grammars[gi].is_literal().then(|| {
+            let freed = f.grammars[gi].freed();
+            decide(&first, &freed, &witnesses, &p.glyph, p.clear_floor)
+        });
         let line = verdict.map_or(first, |v| v.line);
-        let (score, margin) = (line.score(), line.margin());
+        let (score, mut margin) = (line.score(), line.margin());
+        if let Some(rival) = rival {
+            margin = match rival {
+                Some(r) if r.line.text == line.text => margin.min(r.line.margin()),
+                _ => 0.0,
+            };
+        }
         let y = line.glyphs.first().map_or(0.0, |g| g.y);
         note.add(grid, f, Some(&line.text), score, margin, by, line.span(), y);
         if score < p.min_number {

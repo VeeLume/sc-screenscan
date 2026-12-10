@@ -24,6 +24,7 @@ mod read;
 mod replay;
 mod robust;
 mod session;
+mod synth;
 
 #[derive(Parser)]
 #[command(
@@ -148,6 +149,74 @@ enum Command {
         #[arg(long, default_value_t = usize::MAX)]
         limit: usize,
     },
+    /// Draw ships' scan panels as the game would, at screen sizes and FOVs,
+    /// with known values; read and score them. With --validate: the Golem's
+    /// labelled frames drawn again and read beside the real ones.
+    Synth {
+        /// Vehicle record names, comma-separated.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "DRAK_Golem,GAMA_Hyun,MISC_Prospector,ARGO_MOLE,GRIN_ROC"
+        )]
+        ships: Vec<String>,
+        /// Screen sizes, WxH, comma-separated.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "1920x1080,2560x1440,3440x1440,3840x2160,1280x720,1920x1200"
+        )]
+        sizes: Vec<String>,
+        /// Vertical FOVs the player sets, degrees (the seat may render more).
+        #[arg(long, value_delimiter = ',', default_value = "55,63.09,74")]
+        fovs: Vec<f32>,
+        /// Frames per ship, size and FOV.
+        #[arg(long, default_value_t = 8)]
+        frames: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// The names a rock or a row can show.
+        #[arg(long)]
+        names: PathBuf,
+        /// The install's Data.p4k; default: SCREENSCAN_P4K.
+        #[arg(long)]
+        p4k: Option<PathBuf>,
+        /// A Golem recording: its frames give real backgrounds (and with
+        /// --validate and --recording-truth, frames to draw again).
+        #[arg(long)]
+        recording: Option<PathBuf>,
+        #[arg(long)]
+        recording_truth: Option<PathBuf>,
+        /// The labelled Golem screenshots, likewise, and their truth.
+        #[arg(long)]
+        shots: Option<PathBuf>,
+        #[arg(long)]
+        truth: Option<PathBuf>,
+        /// Measure the drawn panel against the real one first.
+        #[arg(long)]
+        validate: bool,
+        /// The FOV the reader is made for; default: the one drawn.
+        #[arg(long)]
+        reader_fov: Option<f32>,
+        /// How frames are finished, `key=value` (`blur=0.3..0.8`, `bloom=0.4`).
+        #[arg(long)]
+        set: Vec<String>,
+        /// Backgrounds in turn: real, dark, mid, bright.
+        #[arg(long, value_delimiter = ',')]
+        grounds: Vec<String>,
+        /// Keep the drawn frames here (PNG), for a look.
+        #[arg(long)]
+        dump: Option<PathBuf>,
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Cook ships' HUDs (one DataCore parse for all) and print how their
+    /// scan panels differ.
+    Cook {
+        /// Vehicle record names, comma-separated.
+        #[arg(long, value_delimiter = ',', required = true)]
+        ships: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -241,6 +310,47 @@ fn main() -> Result<()> {
                 only: &only,
                 diff: &diff,
                 limit,
+            },
+        ),
+        Command::Cook { ships } => synth::layouts(&cache, &ships).map(|_| ()),
+        Command::Synth {
+            ships,
+            sizes,
+            fovs,
+            frames,
+            seed,
+            names,
+            p4k,
+            recording,
+            recording_truth,
+            shots,
+            truth,
+            validate,
+            reader_fov,
+            set,
+            grounds,
+            dump,
+            verbose,
+        } => synth::run(
+            &cache,
+            &synth::Args {
+                ships: &ships,
+                sizes: &sizes,
+                fovs: &fovs,
+                frames,
+                seed,
+                names: &names,
+                p4k: p4k.as_deref(),
+                recording: recording.as_deref(),
+                shots: shots.as_deref(),
+                truth: truth.as_deref(),
+                recording_truth: recording_truth.as_deref(),
+                validate,
+                reader_fov,
+                set: &set,
+                grounds: &grounds,
+                dump: dump.as_deref(),
+                verbose,
             },
         ),
     }
