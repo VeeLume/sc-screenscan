@@ -5,6 +5,7 @@
 //! lab read <dir or image> --names elements.tsv [--truth truth.json] [--out dir] [-v]
 //! lab replay <recording dir> --names elements.tsv [--truth labels.json] [--dump sights.jsonl] [-v]
 //! lab replay <recording dir> --names elements.tsv --sights sights.jsonl [--set tracker.settle=0.5]
+//! lab robust --names elements.tsv [--shots dir --truth truth.json] [--recording dir --recording-truth labels.json] [--only a,b] [--diff a,b]
 //! ```
 //! `read` and `replay` take the fonts and texts from the install whose
 //! `Data.p4k` is `--p4k` or `SCREENSCAN_P4K`. `--out` saves crops of the
@@ -21,6 +22,7 @@ use sc_screenscan::{Body, EyeFrom, Hud, OnScreen, View};
 
 mod read;
 mod replay;
+mod robust;
 mod session;
 
 #[derive(Parser)]
@@ -118,6 +120,34 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
+    /// Both scorings under a set of views a hair apart, one table: how
+    /// much the reads depend on the view's exact pixels.
+    Robust {
+        /// The labelled screenshots (`lab read`'s folder) ...
+        #[arg(long)]
+        shots: Option<PathBuf>,
+        /// ... and their truth.
+        #[arg(long)]
+        truth: Option<PathBuf>,
+        /// A labelled recording (`lab replay`'s folder) ...
+        #[arg(long)]
+        recording: Option<PathBuf>,
+        /// ... and its labels.
+        #[arg(long)]
+        recording_truth: Option<PathBuf>,
+        #[command(flatten)]
+        source: session::Source,
+        /// Only these variants (by name, comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Two variants: trace the screenshot fields one reads right and
+        /// the other not.
+        #[arg(long, value_delimiter = ',')]
+        diff: Vec<String>,
+        /// Stop the recording after this many whole frames.
+        #[arg(long, default_value_t = usize::MAX)]
+        limit: usize,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -190,6 +220,27 @@ fn main() -> Result<()> {
                 set: &set,
                 recorded,
                 starts,
+            },
+        ),
+        Command::Robust {
+            shots,
+            truth,
+            recording,
+            recording_truth,
+            source,
+            only,
+            diff,
+            limit,
+        } => robust::run(
+            &session::Session::load(&cache, &source)?,
+            &robust::Args {
+                shots: shots.as_deref(),
+                truth: truth.as_deref(),
+                recording: recording.as_deref(),
+                recording_truth: recording_truth.as_deref(),
+                only: &only,
+                diff: &diff,
+                limit,
             },
         ),
     }

@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use super::font::{Case, Font, Fonts, Look, Style};
 use super::glyph::{GlyphSet, Grammar, Line, Params, Witness, decide};
 use super::image::{
-    Channel, ClearParams, Features, Frame, Gray, InkParams, clear_view, plain_view,
+    Channel, ClearParams, Features, Frame, Gray, InkParams, clear_view_against, plain_view,
 };
 use super::register::{Labels, Registration, register};
 use super::words::{Fit, Hang, Vocabulary};
@@ -140,6 +140,32 @@ impl ScanRead {
             rows: Vec::new(),
         }
     }
+
+    /// The same reads, none of them sure.
+    fn unsure(mut self) -> Self {
+        fn off<T>(r: &mut Option<Read<T>>) {
+            if let Some(r) = r {
+                r.sure = false;
+            }
+        }
+        off(&mut self.rock);
+        off(&mut self.mass);
+        off(&mut self.resistance);
+        off(&mut self.instability);
+        off(&mut self.difficulty);
+        for row in &mut self.rows {
+            off(&mut row.percent);
+            off(&mut row.name);
+            off(&mut row.quality);
+        }
+        self
+    }
+}
+
+/// Whether `reg` is one at least `labels` labels agree on, within `rms` px
+/// ([`Policy::sure_registration`]).
+fn reg_holds(reg: Option<&Registration>, labels: usize, rms: f32) -> bool {
+    reg.is_some_and(|r| r.inliers() >= labels && r.rms() <= rms)
 }
 
 /// The names the panel can show: the game's localisation has them, but
@@ -186,6 +212,11 @@ pub struct Policy {
     /// A view counts when its weakest digit scores this: a view that
     /// shows the text matches its glyphs well.
     pub clear_floor: f32,
+    /// Where else a number's band is cut for its views, band px (right,
+    /// down) from where the registration puts it: a digit is decided by
+    /// the views of every cut, so that it does not turn on how the band
+    /// happens to fall on the frame's pixels.
+    pub cuts: Vec<[f32; 2]>,
     /// How far a number's first pen (text set from the left) or last
     /// advance (from the right) may be from where the data's alignment
     /// puts it, px. Without the pin a number that lost a digit to glare
@@ -223,6 +254,20 @@ pub struct Policy {
     /// band read every digit alike; a name at its own pair.
     pub sure_digits: [f32; 2],
     pub sure_words: [f32; 2],
+    /// The margin a number read by the ink and its whole range
+    /// ([`plain_view`]) is sure at. The two are one set of pixels seen
+    /// twice, so they agree on a near-white digit's look-alike (`1` and
+    /// `4`, `0` and `6`) more readily than two colour channels do: of such
+    /// reads under a view a few mm or a degree off, look-alikes came with
+    /// margins up to 0.28.
+    pub sure_plain: f32,
+    /// No read is sure on a registration fewer labels agree on than this,
+    /// or one they sit farther from than this rms, px. A map made of a
+    /// few labels on one side of the HUD (a tilted HUD seen from aside
+    /// fits a similarity there) can be off by ten px at the panel, and
+    /// there the layout cuts a value's last digit off as cleanly as a
+    /// digit's own end: `742` read as a sure `74`.
+    pub sure_registration: (usize, f32),
 }
 
 impl Default for Policy {
@@ -246,6 +291,7 @@ impl Default for Policy {
             white_channels: 2,
             plain_look: Look::blurred(0.8),
             clear_floor: 0.6,
+            cuts: vec![[0.5, 0.5]],
             pin_tol: 4.0,
             word_look: Look {
                 blur: 0.8,
@@ -263,6 +309,8 @@ impl Default for Policy {
             pad: [6.0, 3.0],
             sure_digits: [0.75, 0.25],
             sure_words: [0.6, 0.08],
+            sure_plain: 0.3,
+            sure_registration: (9, 1.0),
         }
     }
 }
@@ -521,6 +569,9 @@ struct Inked {
     level: Gray,
     /// The band's red, green and blue, 0..255.
     rgb: [Gray; 3],
+    /// Each channel's background, an opening over the ink's width, taken
+    /// with the context around the band.
+    bg: [Gray; 3],
 }
 
 /// A number on the panel.
@@ -529,6 +580,8 @@ struct NumberField<'h> {
     band: [f32; 4],
     /// Where the data hangs the text in the band, and its baseline.
     home: [f32; 2],
+    /// The font size its templates are set at, px.
+    px: f32,
     grammars: Vec<Grammar>,
     chars: String,
     /// Index into [`ScanReader::digits`].
@@ -541,6 +594,7 @@ struct WordField<'h> {
     on: OnScreen<'h>,
     band: [f32; 4],
     home: [f32; 2],
+    px: f32,
     /// Where the data's alignment hangs the word in the band.
     hang: Hang,
     /// Index into [`ScanReader::words`].
@@ -637,6 +691,8 @@ pub struct Trace {
     pub y: f32,
     /// Where the data hangs the text in the band, and its baseline.
     pub home: [f32; 2],
+    /// The font size its templates are set at, px.
+    pub px: f32,
 }
 
 /// The scan panel's reader for one ship and view: everything rendered
@@ -812,6 +868,7 @@ impl<'a, 'h> Build<'a, 'h> {
             on: *on,
             band,
             home,
+            px: set.px,
             grammars,
             chars,
             digits,
@@ -877,6 +934,7 @@ impl<'a, 'h> Build<'a, 'h> {
             on: *on,
             band,
             home,
+            px: set.px,
             hang: Hang {
                 x: home[0],
                 share: at.share,
@@ -1187,7 +1245,7 @@ impl<'h> ScanReader<'h> {
                 break;
             }
         }
-        ScanRead {
+        let read = ScanRead {
             state,
             registration: Some(reg),
             rock,
@@ -1196,6 +1254,12 @@ impl<'h> ScanReader<'h> {
             instability,
             difficulty,
             rows,
+        };
+        let (labels, rms) = p.sure_registration;
+        if reg_holds(read.registration.as_ref(), labels, rms) {
+            read
+        } else {
+            read.unsure()
         }
     }
 
@@ -1209,6 +1273,25 @@ impl<'h> ScanReader<'h> {
         let wide = grid.grown(m as f32);
         let rgb =
             [Channel::Red, Channel::Green, Channel::Blue].map(|c| cut(frame, &wide, around, c));
+        let bg = rgb
+            .each_ref()
+            .map(|c| Features::background(c, p.open).crop(m, m, w, h));
+        let rgb = rgb.map(|c| c.crop(m, m, w, h));
+        self.inked(rgb, bg)
+    }
+
+    /// The band `grid` cuts, against the backgrounds of a band of the same
+    /// size a fraction of a pixel aside ([`ScanReader::ink`]'s): no context
+    /// is cut for them.
+    fn ink_aside(&self, frame: &Frame, grid: &Grid, size: (usize, usize), bg: &[Gray; 3]) -> Inked {
+        let rgb = [Channel::Red, Channel::Green, Channel::Blue].map(|c| cut(frame, grid, size, c));
+        self.inked(rgb, bg.clone())
+    }
+
+    /// The ink of the channels `rgb` over their backgrounds `bg`: on each
+    /// channel against its own, the most of the three.
+    fn inked(&self, rgb: [Gray; 3], bg: [Gray; 3]) -> Inked {
+        let p = &self.policy.ink;
         // the whole way from the background to saturation; the ink is its
         // upper part
         let whole = InkParams {
@@ -1216,18 +1299,26 @@ impl<'h> ScanReader<'h> {
             hi: 1.0,
             ..*p
         };
-        let level = Features::ink_of([&rgb[0], &rgb[1], &rgb[2]], &whole).crop(m, m, w, h);
+        let mut level = Features::ink_against(&rgb[0], &bg[0], &whole);
+        for k in 1..3 {
+            let other = Features::ink_against(&rgb[k], &bg[k], &whole);
+            for (l, o) in level.v.iter_mut().zip(&other.v) {
+                *l = l.max(*o);
+            }
+        }
         Inked {
             ink: level.ramp(p.lo, p.hi),
             level,
-            rgb: rgb.map(|c| c.crop(m, m, w, h)),
+            rgb,
+            bg,
         }
     }
 
     /// The field's text: read on the ink under its grammars, then decided
     /// by the ink and a second view of the band together
     /// ([`decide`]): a clear view of its colour channels where it has
-    /// one, else the ink's whole range.
+    /// one, else the ink's whole range; both again on the band cut at
+    /// [`Policy::cuts`].
     fn number(
         &self,
         frame: &Frame,
@@ -1237,7 +1328,12 @@ impl<'h> ScanReader<'h> {
     ) -> Option<Read<String>> {
         let p = &self.policy;
         let (grid, size) = (Grid::of(reg, &f.on, f.band), f.size());
-        let Inked { ink, level, rgb } = self.ink(frame, &grid, size);
+        let Inked {
+            ink,
+            level,
+            rgb,
+            bg,
+        } = self.ink(frame, &grid, size);
         let sets = &self.digits[f.digits];
         let first = Line::new(&ink, &sets.first[0], &f.chars, &p.glyph).read_any(&f.grammars);
         let Some((gi, first)) = first else {
@@ -1260,11 +1356,44 @@ impl<'h> ScanReader<'h> {
         };
         // the second view: other pixels' word where a channel is
         // unclipped, else the same ink with its holes kept
-        let clear = clear_view([&rgb[0], &rgb[1], &rgb[2]], &ink, cols.clone(), &how);
+        // the ink's backgrounds where the openings agree: cut with the
+        // band's context, and shared by the cuts aside
+        let clear_bg = if how.open == p.ink.open {
+            bg.clone()
+        } else {
+            rgb.each_ref().map(|c| Features::background(c, how.open))
+        };
+        let clear = clear_view_against(channels(&rgb), channels(&clear_bg), &ink, cols.clone(), &how);
         let second = match &clear {
             Some(view) => Some((view.clone(), &sets.clear[..], 'c')),
-            None => plain_view(&level, &ink, cols, &p.clear).map(|v| (v, &sets.plain[..], 'p')),
+            None => plain_view(&level, &ink, cols.clone(), &p.clear)
+                .map(|v| (v, &sets.plain[..], 'p')),
         };
+        // Both views again on the band cut a fraction of a pixel aside.
+        // Two digits that differ by a hole or a gap a pixel wide (8 and 9,
+        // 6 and 0) are told apart by hundredths of a score, and which one
+        // leads on a view turns on how the band falls on the frame's
+        // pixels: a view whose registration moved by a hundredth of a
+        // pixel read the other digit, and as surely. A digit is what the
+        // views of every cut make of it together, and a read is sure only
+        // where all of them agree.
+        let mut aside: Vec<(Gray, &[GlyphSet], (f32, f32))> = Vec::new();
+        for &[sx, sy] in &p.cuts {
+            let moved = Grid {
+                origin: [0, 1].map(|k| grid.origin[k] + sx * grid.right[k] + sy * grid.down[k]),
+                ..grid
+            };
+            let Inked { ink, level, rgb, .. } = self.ink_aside(frame, &moved, size, &bg);
+            let view = match &clear {
+                Some(_) => {
+                    clear_view_against(channels(&rgb), channels(&clear_bg), &ink, cols.clone(), &how)
+                }
+                    .map(|v| (v, &sets.clear[..])),
+                None => plain_view(&level, &ink, cols.clone(), &p.clear).map(|v| (v, &sets.plain[..])),
+            };
+            aside.push((ink, &sets.first[..], (sx, sy)));
+            aside.extend(view.map(|(v, s)| (v, s, (sx, sy))));
+        }
         let mut witnesses = vec![Witness {
             band: &ink,
             sets: &sets.first[..],
@@ -1277,13 +1406,18 @@ impl<'h> ScanReader<'h> {
                 shift: (0.0, 0.0),
             });
         }
+        witnesses.extend(aside.iter().map(|(band, sets, shift)| Witness {
+            band,
+            sets,
+            shift: *shift,
+        }));
         let verdict = decide(&first, &f.grammars[gi], &witnesses, &p.glyph, p.clear_floor);
         let by = match (&verdict, &second) {
             (Some(v), Some((.., by))) if v.heard[1] => *by,
             _ => '1',
         };
-        // sure takes two views that read every glyph alike, and a line
-        // nothing was cut off
+        // sure takes every view of every cut reading every glyph alike, and
+        // a line nothing was cut off
         let agreed = strangers == 0
             && verdict
                 .as_ref()
@@ -1299,7 +1433,9 @@ impl<'h> ScanReader<'h> {
             value: line.text,
             score,
             margin,
-            sure: agreed && score >= p.sure_digits[0] && margin >= p.sure_digits[1],
+            sure: agreed
+                && score >= p.sure_digits[0]
+                && margin >= if by == 'p' { p.sure_plain } else { p.sure_digits[1] },
         })
     }
 
@@ -1373,6 +1509,7 @@ impl Note<'_> {
                 grid,
                 size: field.size(),
                 home: field.home(),
+                px: field.px(),
                 text: text.map(str::to_string),
                 score,
                 margin,
@@ -1392,6 +1529,8 @@ impl Note<'_> {
 trait Field {
     fn band(&self) -> [f32; 4];
     fn home(&self) -> [f32; 2];
+    /// The font size its templates are set at, px.
+    fn px(&self) -> f32;
 
     /// The band's size, samples.
     fn size(&self) -> (usize, usize) {
@@ -1408,6 +1547,10 @@ impl Field for NumberField<'_> {
     fn home(&self) -> [f32; 2] {
         self.home
     }
+
+    fn px(&self) -> f32 {
+        self.px
+    }
 }
 
 impl Field for WordField<'_> {
@@ -1418,6 +1561,15 @@ impl Field for WordField<'_> {
     fn home(&self) -> [f32; 2] {
         self.home
     }
+
+    fn px(&self) -> f32 {
+        self.px
+    }
+}
+
+/// The three channels of a band, borrowed.
+fn channels(rgb: &[Gray; 3]) -> [&Gray; 3] {
+    rgb.each_ref()
 }
 
 /// The frame on a band's grid.
@@ -1428,6 +1580,55 @@ fn cut(frame: &Frame, grid: &Grid, size: (usize, usize), channel: Channel) -> Gr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registration_few_labels_hold_leaves_no_read_sure() {
+        let sure = |v: f32| {
+            Some(Read {
+                value: v,
+                score: 0.9,
+                margin: 0.5,
+                sure: true,
+            })
+        };
+        let word = |w: &str| {
+            Some(Read {
+                value: w.to_string(),
+                score: 0.9,
+                margin: 0.5,
+                sure: true,
+            })
+        };
+        let read = ScanRead {
+            state: PanelState::Scanned,
+            rock: word("ROCK"),
+            mass: sure(2423.0),
+            resistance: sure(36.0).map(|r| r.map(|v| Some(v as u8)).unwrap()),
+            instability: sure(1.5),
+            difficulty: word("EASY"),
+            rows: vec![Row {
+                percent: sure(9.56),
+                name: word("COPPER (ORE)"),
+                quality: sure(742.0).map(|r| r.map(|v| Some(v as u16)).unwrap()),
+            }],
+            ..ScanRead::empty(None)
+        };
+        assert!(!reg_holds(None, 0, f32::INFINITY));
+        let read = read.unsure();
+        let flags = [
+            read.rock.as_ref().map(|r| r.sure),
+            read.mass.as_ref().map(|r| r.sure),
+            read.resistance.as_ref().map(|r| r.sure),
+            read.instability.as_ref().map(|r| r.sure),
+            read.difficulty.as_ref().map(|r| r.sure),
+            read.rows[0].percent.as_ref().map(|r| r.sure),
+            read.rows[0].name.as_ref().map(|r| r.sure),
+            read.rows[0].quality.as_ref().map(|r| r.sure),
+        ];
+        assert_eq!(flags, [Some(false); 8]);
+        // the values themselves stay
+        assert_eq!(read.mass.map(|r| r.value), Some(2423.0));
+    }
 
     #[test]
     fn a_number_is_parsed_without_its_unit() {

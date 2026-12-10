@@ -45,7 +45,7 @@ pub struct Session {
 }
 
 /// The view the HUD is located with.
-#[derive(clap::Args, Clone, Copy)]
+#[derive(clap::Args, Clone, Copy, Debug)]
 pub struct ViewArgs {
     /// The install profile's view: its FOV as the pilot seat renders it,
     /// the eye moved by the ship's measured correction. Default: the 65°
@@ -136,17 +136,84 @@ impl Session {
 
     /// The reader for frames of this size.
     pub fn reader(&self, width: u32, height: u32) -> Result<ScanReader<'_>> {
-        let view = self.view.view(&self.hud, [width as f32, height as f32])?;
+        self.reader_as(&self.view, width, height, true)
+    }
+
+    /// The reader for frames of this size as `view` sees them, the
+    /// session's own view aside; `say`: whether to print what it made.
+    pub fn reader_as(
+        &self,
+        view: &ViewArgs,
+        width: u32,
+        height: u32,
+        say: bool,
+    ) -> Result<ScanReader<'_>> {
+        let view = view.view(&self.hud, [width as f32, height as f32])?;
         let t = Instant::now();
         let reader = ScanReader::new(&self.hud, &view, &self.fonts, &self.texts, &self.names)?;
-        eprintln!(
-            "reader for {width}x{height} prepared in {:.0} ms (FOV {:.2}, eye correction {:+.3} m)",
-            t.elapsed().as_secs_f32() * 1e3,
-            view.vertical_fov,
-            view.eye_correction
-        );
+        if say {
+            eprintln!(
+                "reader for {width}x{height} prepared in {:.0} ms (FOV {:.2}, eye correction {:+.4} m)",
+                t.elapsed().as_secs_f32() * 1e3,
+                view.vertical_fov,
+                view.eye_correction
+            );
+        }
         Ok(reader)
     }
+
+    /// The view the session was given.
+    pub fn view(&self) -> ViewArgs {
+        self.view
+    }
+}
+
+/// `img` shrunk by `k` (0 < k ≤ 1) as a screen of that size would show
+/// it: each output pixel the mean of the input area it covers.
+pub fn shrunk(img: &RgbaImage, k: f32) -> RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    let (ow, oh) = (
+        ((w as f32 * k).round() as u32).max(1),
+        ((h as f32 * k).round() as u32).max(1),
+    );
+    // per output column (row): the input columns it covers and how much
+    let spans = |n: u32, on: u32| -> Vec<Vec<(u32, f32)>> {
+        let step = n as f32 / on as f32;
+        (0..on)
+            .map(|o| {
+                let (a, b) = (o as f32 * step, (o + 1) as f32 * step);
+                (a.floor() as u32..(b.ceil() as u32).min(n))
+                    .map(|i| {
+                        let cover = (b.min(i as f32 + 1.0) - a.max(i as f32)).max(0.0);
+                        (i, cover / step)
+                    })
+                    .filter(|s| s.1 > 0.0)
+                    .collect()
+            })
+            .collect()
+    };
+    let (xs, ys) = (spans(w, ow), spans(h, oh));
+    let raw = img.as_raw();
+    let mut out = RgbaImage::new(ow, oh);
+    for (oy, ry) in ys.iter().enumerate() {
+        for (ox, rx) in xs.iter().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for &(y, wy) in ry {
+                for &(x, wx) in rx {
+                    let i = ((y * w + x) * 4) as usize;
+                    for (k, a) in acc.iter_mut().enumerate() {
+                        *a += raw[i + k] as f32 * wx * wy;
+                    }
+                }
+            }
+            out.put_pixel(
+                ox as u32,
+                oy as u32,
+                image::Rgba(acc.map(|v| v.round().clamp(0.0, 255.0) as u8)),
+            );
+        }
+    }
+    out
 }
 
 /// The readers of a run, one per frame size met.

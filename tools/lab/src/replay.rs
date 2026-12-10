@@ -27,7 +27,7 @@ use sc_screenscan::read::scan::{PanelState, Read, ScanRead};
 use sc_screenscan::session::{Config, Event, Follower, Panel, Session as Pipeline, Sight, sight};
 use serde_json::{Value, json};
 
-use crate::session::{INERT, Session, Source, frame, times};
+use crate::session::{INERT, Session, Source, ViewArgs, frame, times};
 
 pub struct Args<'a> {
     pub dir: &'a Path,
@@ -271,7 +271,7 @@ struct TruthVisit {
 }
 
 #[derive(Default)]
-struct Truth {
+pub struct Truth {
     visits: Vec<TruthVisit>,
     /// frame → (visit, beam state)
     frames: BTreeMap<String, (usize, Option<String>)>,
@@ -343,7 +343,7 @@ impl Truth {
     /// showed (`resist`, `instab` and the `frames` of each: the beam
     /// changes them) and what the labeller is `certain` of; and `frames`,
     /// each frame's `visit` and `state`.
-    fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let v: Value = serde_json::from_str(&text)?;
@@ -888,7 +888,17 @@ fn median(v: &mut [u32]) -> String {
 }
 
 impl Report {
-    fn print(&self, truth: &Truth, verbose: bool) {
+    /// Prints the report when `loud`; either way its scores.
+    fn print(&self, truth: &Truth, verbose: bool, loud: bool) -> Summary {
+        // quiet for `lab robust`, which tables many runs' scores
+        macro_rules! println {
+            ($($t:tt)*) => {
+                if loud {
+                    std::println!($($t)*)
+                }
+            };
+        }
+        let mut summary = Summary::default();
         println!("\n== frames ==");
         for (k, n) in self.panels.iter().chain(&self.sums).chain(&self.events) {
             println!("{n:6}  {k}");
@@ -1079,8 +1089,12 @@ impl Report {
                     t.leading[1],
                     median(&mut t.right_at)
                 );
+                if kind == "mass" && !t.right_at.is_empty() {
+                    summary.mass_settles = Some(t.right_at[t.right_at.len() / 2]);
+                }
             }
         }
+        summary.settled_wrong = all_wrong;
         println!("settled and wrong: {all_wrong} frame-values");
         for l in &wrong_lines {
             println!("    {l}");
@@ -1106,6 +1120,9 @@ impl Report {
             );
             for kind in KINDS {
                 if let Some(c) = self.raw.get(kind) {
+                    summary
+                        .raw
+                        .insert(kind, [c.right, c.wrong, c.none, c.sure_wrong]);
                     println!(
                         "  {kind:<12} {:>6} {:>6} {:>6} {:>5.1}%   {:>10} {:>10}",
                         c.right,
@@ -1131,6 +1148,7 @@ impl Report {
                 println!("    {l}");
             }
         }
+        summary
     }
 
     /// The frames each visit showed its rock on while the labels have
@@ -1317,7 +1335,7 @@ fn config(set: &[String]) -> Result<Config> {
 }
 
 /// The recording's whole frames in order: name and capture time.
-fn frames(dir: &Path) -> Result<Vec<(String, Duration, Value)>> {
+pub fn frames(dir: &Path) -> Result<Vec<(String, Duration, Value)>> {
     let reads = std::fs::read_to_string(dir.join("reads.jsonl"))
         .with_context(|| format!("reading {}", dir.join("reads.jsonl").display()))?;
     let mut out = Vec::new();
@@ -1367,7 +1385,7 @@ pub fn run(cache: &Path, source: &Source, a: &Args) -> Result<()> {
         if a.starts {
             report.close("");
             report.linger(&truth);
-            report.print(&truth, a.verbose);
+            report.print(&truth, a.verbose, true);
             starts(&all, &truth, &cfg);
             return Ok(());
         }
@@ -1380,93 +1398,213 @@ pub fn run(cache: &Path, source: &Source, a: &Args) -> Result<()> {
             )),
             None => None,
         };
-        let mut pipeline: Option<((u32, u32), Pipeline)> = None;
-        let mut tally = Tally::default();
-        let (mut whole, mut registered, mut lost, mut skipped) = (0u32, 0u32, 0u32, 0u32);
-        let (mut cold, mut tracked, mut idle, mut lost_ms) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut had_hint = false;
+        let mut run = Run::new(&session, session.view(), cfg.clone(), true);
         for (name, at, theirs) in frames(a.dir)? {
-            if whole as usize >= a.limit {
+            if run.whole as usize >= a.limit {
                 break;
             }
             let img = image::open(a.dir.join(&name))
                 .with_context(|| name.clone())?
                 .to_rgba8();
-            // the recording also keeps crops of the panel: not whole frames
-            if img.width() < 1000 {
+            let Some(fed) = run.feed(&name, at, &theirs, &img, a.recorded, &truth)? else {
                 continue;
-            }
-            whole += 1;
-            let size = (img.width(), img.height());
-            // a reader is for one frame size: another size, another session
-            let fresh = pipeline.as_ref().is_none_or(|p| p.0 != size);
-            if fresh {
-                let reader = session.reader(size.0, size.1)?;
-                let inert = session.names.inert.clone();
-                pipeline = Some((size, Pipeline::with(reader, inert, None, cfg.clone())));
-                had_hint = false;
-            }
-            let p = &mut pipeline.as_mut().expect("made above").1;
-            let f = frame(&img)?;
-            let t = Instant::now();
-            let update = p.feed_at(&f, at);
-            let ms = t.elapsed().as_secs_f32() * 1e3;
-            let found = update.registration().is_some();
-            match (&update.read, found, had_hint) {
-                (None, ..) => skipped += 1,
-                (Some(_), false, true) => {
-                    lost += 1;
-                    lost_ms.push(ms);
-                }
-                (Some(_), _, false) => cold.push(ms),
-                (Some(r), true, true) if r.state == PanelState::Scanned => tracked.push(ms),
-                (Some(_), true, true) => idle.push(ms),
-            }
-            registered += u32::from(found);
-            had_hint = found;
-            let seen = match &update.read {
-                Some(r) => sight(r, session.names.inert.as_deref()),
-                None => Sight::NoHud,
             };
-            if let (true, Some(r)) = (a.recorded, &update.read)
-                && theirs["panel"].is_object()
-                && r.state == PanelState::Scanned
-            {
-                compare(&mut tally, &session.ids, &theirs, r);
-            }
             if let Some(out) = &mut dump {
                 let line = json!({
                     "frame": name,
                     "at_ms": at.as_millis() as u64,
-                    "new_session": fresh,
-                    "ms": ms,
-                    "sight": seen,
+                    "new_session": fed.fresh,
+                    "ms": fed.ms,
+                    "sight": fed.seen,
                 });
                 writeln!(out, "{line}")?;
             }
             if a.verbose {
-                line_of(&name, &seen, &update);
+                line_of(&name, &fed.seen, &fed.update);
             }
-            report.frame(&name, &seen, &update, &truth);
         }
-        println!(
-            "{whole} whole frames: HUD registered on {registered} ({:.1} %); {lost} tracks lost; {skipped} frames not searched",
-            pc(registered, whole)
-        );
-        println!("time per frame, registration and panel:");
-        println!("  tracked, panel read: {}", times(&mut tracked));
-        println!("  tracked, no panel:   {}", times(&mut idle));
-        println!("  track lost:          {}", times(&mut lost_ms));
-        println!("  cold (whole frame):  {}", times(&mut cold));
+        run.print_times();
         if a.recorded {
-            tally.print();
+            run.tally.print();
         }
+        report = run.report;
     }
     report.close("");
     report.linger(&truth);
-    report.print(&truth, a.verbose);
+    report.print(&truth, a.verbose, true);
     Ok(())
+}
+
+/// What one frame did, for the caller's own output.
+pub struct Fed {
+    pub fresh: bool,
+    pub ms: f32,
+    pub seen: Sight,
+    pub update: sc_screenscan::session::Update,
+}
+
+/// The pipeline run over a recording's frames as one view sees them:
+/// `lab replay` runs one, `lab robust` one per view over the same frames.
+pub struct Run<'s> {
+    session: &'s Session,
+    view: ViewArgs,
+    cfg: Config,
+    say: bool,
+    pipeline: Option<((u32, u32), Pipeline<'s>)>,
+    report: Report,
+    tally: Tally,
+    pub whole: u32,
+    registered: u32,
+    lost: u32,
+    skipped: u32,
+    cold: Vec<f32>,
+    tracked: Vec<f32>,
+    idle: Vec<f32>,
+    lost_ms: Vec<f32>,
+    had_hint: bool,
+    /// Per registered frame with a scanned panel: the map's scale at its
+    /// inliers' middle, and their rms.
+    scales: Vec<f32>,
+    rms: Vec<f32>,
+}
+
+impl<'s> Run<'s> {
+    pub fn new(session: &'s Session, view: ViewArgs, cfg: Config, say: bool) -> Self {
+        Self {
+            session,
+            view,
+            cfg,
+            say,
+            pipeline: None,
+            report: Report::default(),
+            tally: Tally::default(),
+            whole: 0,
+            registered: 0,
+            lost: 0,
+            skipped: 0,
+            cold: Vec::new(),
+            tracked: Vec::new(),
+            idle: Vec::new(),
+            lost_ms: Vec::new(),
+            had_hint: false,
+            scales: Vec::new(),
+            rms: Vec::new(),
+        }
+    }
+
+    /// One frame of the recording; `None` for a crop, which is no whole
+    /// frame.
+    pub fn feed(
+        &mut self,
+        name: &str,
+        at: Duration,
+        theirs: &Value,
+        img: &image::RgbaImage,
+        recorded: bool,
+        truth: &Truth,
+    ) -> Result<Option<Fed>> {
+        // the recording also keeps crops of the panel: not whole frames
+        if img.width() < 1000 {
+            return Ok(None);
+        }
+        self.whole += 1;
+        let size = (img.width(), img.height());
+        // a reader is for one frame size: another size, another session
+        let fresh = self.pipeline.as_ref().is_none_or(|p| p.0 != size);
+        if fresh {
+            let reader = self.session.reader_as(&self.view, size.0, size.1, self.say)?;
+            let inert = self.session.names.inert.clone();
+            self.pipeline = Some((size, Pipeline::with(reader, inert, None, self.cfg.clone())));
+            self.had_hint = false;
+        }
+        let p = &mut self.pipeline.as_mut().expect("made above").1;
+        let f = frame(img)?;
+        let t = Instant::now();
+        let update = p.feed_at(&f, at);
+        let ms = t.elapsed().as_secs_f32() * 1e3;
+        let found = update.registration().is_some();
+        match (&update.read, found, self.had_hint) {
+            (None, ..) => self.skipped += 1,
+            (Some(_), false, true) => {
+                self.lost += 1;
+                self.lost_ms.push(ms);
+            }
+            (Some(_), _, false) => self.cold.push(ms),
+            (Some(r), true, true) if r.state == PanelState::Scanned => self.tracked.push(ms),
+            (Some(_), true, true) => self.idle.push(ms),
+        }
+        if let Some(r) = &update.read
+            && r.state == PanelState::Scanned
+            && let Some(reg) = &r.registration
+        {
+            self.scales.push(crate::read::scale(reg));
+            self.rms.push(reg.rms());
+        }
+        self.registered += u32::from(found);
+        self.had_hint = found;
+        let seen = match &update.read {
+            Some(r) => sight(r, self.session.names.inert.as_deref()),
+            None => Sight::NoHud,
+        };
+        if let (true, Some(r)) = (recorded, &update.read)
+            && theirs["panel"].is_object()
+            && r.state == PanelState::Scanned
+        {
+            compare(&mut self.tally, &self.session.ids, theirs, r);
+        }
+        self.report.frame(name, &seen, &update, truth);
+        Ok(Some(Fed {
+            fresh,
+            ms,
+            seen,
+            update,
+        }))
+    }
+
+    fn print_times(&mut self) {
+        println!(
+            "{} whole frames: HUD registered on {} ({:.1} %); {} tracks lost; {} frames not searched",
+            self.whole,
+            self.registered,
+            pc(self.registered, self.whole),
+            self.lost,
+            self.skipped
+        );
+        println!("time per frame, registration and panel:");
+        println!("  tracked, panel read: {}", times(&mut self.tracked));
+        println!("  tracked, no panel:   {}", times(&mut self.idle));
+        println!("  track lost:          {}", times(&mut self.lost_ms));
+        println!("  cold (whole frame):  {}", times(&mut self.cold));
+    }
+
+    /// The run's scores, nothing printed.
+    pub fn finish(mut self, truth: &Truth) -> Summary {
+        self.report.close("");
+        self.report.linger(truth);
+        let mut s = self.report.print(truth, false, false);
+        s.tracked = std::mem::take(&mut self.tracked);
+        s.scales = std::mem::take(&mut self.scales);
+        s.rms = std::mem::take(&mut self.rms);
+        s.registered = [self.registered, self.whole];
+        s
+    }
+}
+
+/// A replay's scores, for `lab robust`'s table.
+#[derive(Default)]
+pub struct Summary {
+    /// Per kind of value: the raw reads against the labels, per frame.
+    pub raw: BTreeMap<&'static str, [u32; 4]>,
+    pub settled_wrong: u32,
+    /// Readings until the mass first settled right: median.
+    pub mass_settles: Option<u32>,
+    /// Frames the HUD was registered on, of the whole frames.
+    pub registered: [u32; 2],
+    /// Tracked frames with a panel read, ms.
+    pub tracked: Vec<f32>,
+    /// Per frame with a scanned panel: the map's scale and rms.
+    pub scales: Vec<f32>,
+    pub rms: Vec<f32>,
 }
 
 /// A frame's line for `-v`: what was read, and what the rock shows after.

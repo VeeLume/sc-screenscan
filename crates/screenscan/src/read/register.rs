@@ -342,78 +342,9 @@ fn pool2(g: &Gray) -> Gray {
 
 // ── Feature maps ────────────────────────────────────────────────────────────
 
-/// Min or max (`take`) over a window of `k` (odd) samples around each
-/// sample of `src`, the window cut off at the ends: van Herk's running
-/// blocks, three `take`s a sample whatever `k` (`Gray::min_filter` costs
-/// `k`).
-fn slide(src: &[f32], dst: &mut [f32], k: usize, tmp: &mut Vec<f32>, take: fn(f32, f32) -> f32) {
-    let n = src.len();
-    if n == 0 {
-        return;
-    }
-    let r = k / 2;
-    tmp.clear();
-    tmp.resize(2 * n, 0.0);
-    let (g, h) = tmp.split_at_mut(n);
-    // g: from each block's start up to the sample; h: from the sample to
-    // its block's end
-    for i in 0..n {
-        g[i] = if i % k == 0 {
-            src[i]
-        } else {
-            take(g[i - 1], src[i])
-        };
-    }
-    for i in (0..n).rev() {
-        h[i] = if i == n - 1 || (i + 1) % k == 0 {
-            src[i]
-        } else {
-            take(h[i + 1], src[i])
-        };
-    }
-    for (i, d) in dst.iter_mut().enumerate() {
-        let (lo, hi) = (i.saturating_sub(r), (i + r).min(n - 1));
-        *d = if lo / k != hi / k {
-            take(h[lo], g[hi])
-        } else if lo % k == 0 {
-            g[hi]
-        } else {
-            h[lo]
-        };
-    }
-}
-
-/// `take` over a k x k square, edges cut off.
-fn slide2(g: &Gray, k: usize, take: fn(f32, f32) -> f32) -> Gray {
-    let (w, h) = (g.w, g.h);
-    let mut rows = Gray::new(w, h);
-    let mut tmp = Vec::new();
-    for y in 0..h {
-        slide(
-            &g.v[y * w..(y + 1) * w],
-            &mut rows.v[y * w..(y + 1) * w],
-            k,
-            &mut tmp,
-            take,
-        );
-    }
-    let mut out = Gray::new(w, h);
-    let (mut col, mut res) = (vec![0.0; h], vec![0.0; h]);
-    for x in 0..w {
-        for y in 0..h {
-            col[y] = rows.v[y * w + x];
-        }
-        slide(&col, &mut res, k, &mut tmp, take);
-        for y in 0..h {
-            out.v[y * w + x] = res[y];
-        }
-    }
-    out
-}
-
 /// The grey opening over k x k: the background bright text sits on.
 fn opened(g: &Gray, k: usize) -> Gray {
-    slide2(&slide2(g, k, f32::min), k, f32::max)
+    g.min_filter(k).max_filter(k)
 }
 
 /// How far above its background (toward saturation) a pixel must be to
@@ -755,8 +686,22 @@ fn measure(
     margin: usize,
     level: Level,
 ) -> Vec<LabelFit> {
+    measure_each(frame, labels, which, map, shift, |_| margin, level)
+}
+
+/// [`measure`] with a margin per label.
+fn measure_each(
+    frame: &Frame,
+    labels: &Labels,
+    which: impl Iterator<Item = usize>,
+    map: &Map,
+    shift: impl Fn(usize) -> [f32; 2],
+    margin: impl Fn(usize) -> usize,
+    level: Level,
+) -> Vec<LabelFit> {
     let mut out = Vec::new();
     for i in which {
+        let margin = margin(i);
         let l = &labels.labels[i];
         let [w, h] = l.size();
         let centre = l.centre();
@@ -1155,6 +1100,70 @@ fn refined(
     solve_fits(labels, fits, model, Some(&coarse.map)).unwrap_or(coarse)
 }
 
+/// How far a label is looked for around a map, nominal px per px it is
+/// from the labels the map was made of: what a few tenths of a percent of
+/// scale or a degree of tilt leaves the far side of the HUD off by.
+const GROW_SLACK: f32 = 0.05;
+/// The most a label is looked for that far out, nominal px.
+const GROW_MAX: f32 = 72.0;
+/// Rounds of looking again.
+const GROW_ROUNDS: usize = 3;
+/// So many agreeing labels end the wide search: a pose most of the HUD's
+/// shown labels agree on. Fewer, and a pose another tilt proposes may be
+/// the HUD's: a tilted HUD agrees with an upright guess in six labels
+/// near its middle, and stopping there made which pose a shot registered
+/// at turn on sub-pixel details of the view.
+const CLEAR: usize = 9;
+
+/// `reg` with every label looked for again around it, the farther from
+/// the labels it agrees with the wider, and solved again; until that finds
+/// no more.
+///
+/// A proposal's size and tilt are a few percent off, so its first map is
+/// made of the labels near where it was centred, and it is only good
+/// there: on the far side of the HUD it may be off by tens of px, where a
+/// label is then missed, or a weak look-alike a little aside is taken for
+/// it. Which labels made the first map turns on where the coarse search's
+/// proposal fell, so without this the map a frame registers to depends on
+/// sub-pixel details of the view: two views of the HUD a fifth of a pixel
+/// apart registered one shot 1 px apart at the scan panel and 30 px apart
+/// at the far labels. Looking again from the map until it is a fixed point
+/// takes most starts to the same map. Not all: a map is only taken over by
+/// one more labels agree on, and an affine fit of a cluster of labels on
+/// one side can put the far side 60 px off, out of reach.
+fn grown(frame: &Frame, labels: &Labels, mut reg: Registration, model: Model) -> Registration {
+    for _ in 0..GROW_ROUNDS {
+        let inliers: Vec<[f32; 2]> = reg
+            .fits
+            .iter()
+            .filter(|f| f.inlier)
+            .map(|f| f.nominal)
+            .collect();
+        let n = inliers.len().max(1) as f32;
+        // from the middle of the agreeing labels, not the nearest of
+        // them: a weak look-alike taken for a far label agrees too
+        let mid = [0, 1].map(|k| inliers.iter().map(|p| p[k]).sum::<f32>() / n);
+        let margin = |i: usize| {
+            let far = GROW_SLACK * dist(labels.labels[i].centre(), mid);
+            (far.min(GROW_MAX).ceil() as usize).max(VERIFY_MARGIN / 2)
+        };
+        let fits = measure_each(
+            frame,
+            labels,
+            0..labels.labels.len(),
+            &reg.map,
+            |i| reg.shift(labels, i),
+            margin,
+            Level::Half,
+        );
+        match solve_fits(labels, fits, model, Some(&reg.map)) {
+            Some(next) if next.confidence > reg.confidence + 0.05 => reg = next,
+            _ => break,
+        }
+    }
+    reg
+}
+
 // ── The wide search ─────────────────────────────────────────────────────────
 
 /// The frame is searched at a `HALF * POOL`th of its resolution.
@@ -1367,7 +1376,7 @@ const SCALES: [[f32; 2]; 6] = [
 /// Its tilts, degrees: upright first.
 const TILTS: [f32; 7] = [0.0, -5.0, 5.0, -10.0, 10.0, -15.0, 15.0];
 /// Proposals verified per tilt.
-const VERIFIED: usize = 5;
+const VERIFIED: usize = 8;
 /// How far a label is looked for around a proposal, nominal px: the
 /// coarse grid's cell and what half a step of size or tilt moves a label
 /// near the proposal's centre.
@@ -1534,7 +1543,7 @@ fn near(half: &Gray, labels: &Labels, centroid: [f32; 2]) -> Vec<Proposal> {
             let ncc = Scorer::new(&patch).map(&t, 0.02 * t.spread());
             // a neighbouring size or a degree of tilt moves a label a few
             // px: its best match around counts
-            let ncc = slide2(&ncc, 5, f32::max);
+            let ncc = ncc.max_filter(5);
             for (a, v) in votes.v.iter_mut().zip(&ncc.v) {
                 *a += v.max(0.0).powi(2);
             }
@@ -1616,7 +1625,8 @@ fn wide(frame: &Frame, labels: &Labels, model: Model) -> Option<Registration> {
             Level::Half,
         );
         let second = solve_fits(labels, fits, model, Some(&first.map)).unwrap_or(first);
-        Some(refined(frame, labels, second, model, REFINE_MARGIN))
+        let grown = grown(frame, labels, second, model);
+        Some(refined(frame, labels, grown, model, REFINE_MARGIN))
     };
     for tilt in TILTS {
         let mut proposals: Vec<Proposal> = Vec::new();
@@ -1672,7 +1682,7 @@ fn wide(frame: &Frame, labels: &Labels, model: Model) -> Option<Registration> {
         }
         // Upright and nothing clear: before the tilts, the slower look
         // near the predicted place, which a washed-out frame needs.
-        if tilt == 0.0 && found.as_ref().is_none_or(|f| f.inliers() < 6) {
+        if tilt == 0.0 && found.as_ref().is_none_or(|f| f.inliers() < CLEAR) {
             for p in near(&half, labels, centroid).iter().take(NEAR_VERIFIED) {
                 if let Some(reg) = verify(p)
                     && found.as_ref().is_none_or(|f| reg.confidence > f.confidence)
@@ -1682,7 +1692,7 @@ fn wide(frame: &Frame, labels: &Labels, model: Model) -> Option<Registration> {
             }
         }
         // a pose most labels agree on needs no further tilts
-        if found.as_ref().is_some_and(|f| f.inliers() >= 6) {
+        if found.as_ref().is_some_and(|f| f.inliers() >= CLEAR) {
             break;
         }
     }
@@ -1823,15 +1833,6 @@ mod tests {
     }
 
     #[test]
-    fn the_running_filter_is_the_plain_one() {
-        let g = super::super::image::tests::noise(37, 23, 5);
-        for k in [3, 5, 13, 21] {
-            assert_eq!(slide2(&g, k, f32::min).v, g.min_filter(k).v, "min {k}");
-            assert_eq!(slide2(&g, k, f32::max).v, g.max_filter(k).v, "max {k}");
-        }
-    }
-
-    #[test]
     fn the_transform_comes_back() {
         let (w, h) = (16, 8);
         let src: Vec<f32> = (0..w * h).map(|i| ((i * 37 % 11) as f32) - 5.0).collect();
@@ -1928,6 +1929,40 @@ mod tests {
         let frame = Frame::rgba(&px, w, h).unwrap();
         assert!(register(&frame, &labels, Some(&reg)).is_none());
         assert!(register(&frame, &labels, None).is_none());
+    }
+
+    #[test]
+    fn a_map_made_on_one_side_takes_in_the_far_labels() {
+        let labels = labels();
+        let (w, h) = (1280, 720);
+        let truth = Map::similarity(1.02, 0.0, [-20.0, 10.0]);
+        let px = drawn(&labels, &truth, w, h);
+        let frame = Frame::rgba(&px, w, h).unwrap();
+        // a start 2 % small, right between the two upper-left labels: they
+        // are 5 px off and found, the far side is 9 to 16 px off
+        let at = [310.0, 190.0];
+        let p = truth.apply(at);
+        let start = Map::similarity(1.0, 0.0, [0, 1].map(|k| f64::from(p[k] - at[k])));
+        let fits = measure_each(
+            &frame,
+            &labels,
+            0..labels.len(),
+            &start,
+            |_| [0.0; 2],
+            |_| VERIFY_MARGIN / 2,
+            Level::Half,
+        );
+        let first = solve_fits(&labels, fits, Model::Homography, Some(&start)).expect("a map");
+        assert!(first.inliers() < 6, "{:?}", first.fits);
+        let reg = grown(&frame, &labels, first, Model::Homography);
+        assert_eq!(reg.inliers(), 6, "{:?}", reg.fits);
+        for p in CORNERS {
+            assert!(
+                close(reg.point(p), truth.apply(p), 1.0),
+                "{p:?}: {:?}",
+                reg.point(p)
+            );
+        }
     }
 
     #[test]

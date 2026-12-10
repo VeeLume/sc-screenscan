@@ -114,27 +114,71 @@ impl Gray {
 
     /// `take` (max or min) over a k x k square, edges clamped: a pass along
     /// the rows, then one down the columns.
-    fn filter(&self, k: usize, take: impl Fn(f32, f32) -> f32 + Copy) -> Self {
-        let r = k / 2;
+    ///
+    /// Both passes are van Herk's running blocks (three `take`s a sample
+    /// whatever `k`); the one down the columns runs on whole rows at once.
+    /// `none`: what `take` keeps anything against (∞ for a min).
+    pub(crate) fn filter<F: Fn(f32, f32) -> f32 + Copy>(&self, k: usize, take: F, none: f32) -> Self {
         let (w, h) = (self.w, self.h);
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || k <= 1 {
             return self.clone();
         }
-        let mut tmp = self.v.clone();
-        for (src, dst) in self.v.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
-            for (x, d) in dst.iter_mut().enumerate() {
-                for &v in &src[x.saturating_sub(r)..=(x + r).min(w - 1)] {
-                    *d = take(*d, v);
+        let mut rows = vec![0.0; w * h];
+        let mut tmp = Vec::new();
+        for (src, dst) in self.v.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
+            slide(src, dst, k, &mut tmp, take, none);
+        }
+        // down the columns: rows padded with `none` above and below, so
+        // every window is whole
+        let r = k / 2;
+        let k = 2 * r + 1;
+        let m = h + 2 * r;
+        let row = |j: usize| (j >= r && j < r + h).then(|| &rows[(j - r) * w..(j - r + 1) * w]);
+        let mut g = vec![none; m * w];
+        for j in 0..m {
+            let (before, here) = g.split_at_mut(j * w);
+            let here = &mut here[..w];
+            match (j % k == 0, row(j)) {
+                (true, Some(src)) => here.copy_from_slice(src),
+                (true, None) => {}
+                (false, src) => {
+                    let prev = &before[(j - 1) * w..];
+                    match src {
+                        Some(src) => {
+                            for ((o, p), s) in here.iter_mut().zip(prev).zip(src) {
+                                *o = take(*p, *s);
+                            }
+                        }
+                        None => here.copy_from_slice(&prev[..w]),
+                    }
                 }
             }
         }
-        let mut out = tmp.clone();
-        for y in 0..h {
-            let row = &mut out[y * w..(y + 1) * w];
-            for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
-                for (m, &v) in row.iter_mut().zip(&tmp[yy * w..(yy + 1) * w]) {
-                    *m = take(*m, v);
+        let mut hh = vec![none; m * w];
+        for j in (0..m).rev() {
+            let (here, after) = hh.split_at_mut((j + 1) * w);
+            let here = &mut here[j * w..];
+            match (j == m - 1 || j % k == k - 1, row(j)) {
+                (true, Some(src)) => here.copy_from_slice(src),
+                (true, None) => {}
+                (false, src) => {
+                    let next = &after[..w];
+                    match src {
+                        Some(src) => {
+                            for ((o, n), s) in here.iter_mut().zip(next).zip(src) {
+                                *o = take(*n, *s);
+                            }
+                        }
+                        None => here.copy_from_slice(next),
+                    }
                 }
+            }
+        }
+        let mut out = vec![0.0; w * h];
+        for y in 0..h {
+            let (a, b) = (&hh[y * w..(y + 1) * w], &g[(y + 2 * r) * w..(y + 2 * r + 1) * w]);
+            for ((o, a), b) in out[y * w..(y + 1) * w].iter_mut().zip(a).zip(b) {
+                *o = take(*a, *b);
             }
         }
         Self { w, h, v: out }
@@ -142,12 +186,12 @@ impl Gray {
 
     /// Grey dilation (max) over a k x k square.
     pub fn max_filter(&self, k: usize) -> Self {
-        self.filter(k, f32::max)
+        self.filter(k, f32::max, f32::NEG_INFINITY)
     }
 
     /// Grey erosion (min) over a k x k square.
     pub fn min_filter(&self, k: usize) -> Self {
-        self.filter(k, f32::min)
+        self.filter(k, f32::min, f32::INFINITY)
     }
 
     /// Thin dark lines: (closing − v) / gain, clipped to 0..1 (closing = a
@@ -203,6 +247,56 @@ impl Gray {
             h: self.h,
             v: pass(&pass(&self.v, true), false),
         }
+    }
+}
+
+/// Min or max (`take`) over a window of `k` samples around each sample of
+/// `src` (`k / 2` either side), the window cut off at the ends: van Herk's
+/// running blocks, three `take`s a sample whatever `k`.
+fn slide<F: Fn(f32, f32) -> f32>(
+    src: &[f32],
+    dst: &mut [f32],
+    k: usize,
+    tmp: &mut Vec<f32>,
+    take: F,
+    none: f32,
+) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    let r = k / 2;
+    // the blocks are a whole window wide, so every window spans at most two
+    let k = 2 * r + 1;
+    // the ends padded with what `take` keeps anything against, so that
+    // every window is whole
+    let m = n + 2 * r;
+    tmp.clear();
+    tmp.resize(3 * m, none);
+    let (s, gh) = tmp.split_at_mut(m);
+    let (g, h) = gh.split_at_mut(m);
+    s[r..r + n].copy_from_slice(src);
+    // g: from each block's start up to the sample; h: from the sample to
+    // its block's end
+    let mut at = 0;
+    for i in 0..m {
+        g[i] = if at == 0 { s[i] } else { take(g[i - 1], s[i]) };
+        at = if at + 1 == k { 0 } else { at + 1 };
+    }
+    // the last block may be cut short: it ends at the end
+    let mut at = (m - 1) % k;
+    for i in (0..m).rev() {
+        h[i] = if i == m - 1 || at == k - 1 {
+            s[i]
+        } else {
+            take(h[i + 1], s[i])
+        };
+        at = if at == 0 { k - 1 } else { at - 1 };
+    }
+    // the window of sample i is i..=i + 2r padded: a block's tail and the
+    // next one's head, or one whole block
+    for (i, d) in dst.iter_mut().enumerate() {
+        *d = take(h[i], g[i + 2 * r]);
     }
 }
 
@@ -497,7 +591,19 @@ impl Features {
         if p.open == 0 {
             return value.ramp(p.lo, p.hi);
         }
-        let bg = value.min_filter(p.open).max_filter(p.open);
+        Self::ink_against(value, &Self::background(value, p.open), p)
+    }
+
+    /// The local background text stands on: an opening over `open` px,
+    /// wider than a glyph's stroke.
+    pub fn background(value: &Gray, open: usize) -> Gray {
+        value.min_filter(open).max_filter(open)
+    }
+
+    /// [`Features::ink`] against a background already known (`p.open` not
+    /// 0): the same band cut a fraction of a pixel aside stands on the
+    /// same background.
+    pub fn ink_against(value: &Gray, bg: &Gray, p: &InkParams) -> Gray {
         let mut ink = value.clone();
         for (v, b) in ink.v.iter_mut().zip(&bg.v) {
             // little room above a near-saturated background: no ink
@@ -537,6 +643,10 @@ pub struct ClearParams {
     /// The view is 0 up to this share of the way from the background to
     /// the text's peak: keeps the texture behind the HUD out.
     pub lo: f32,
+    /// Candidates whose text stands at least this share as high over the
+    /// background as the best one's join the view, weighted from 0 here to
+    /// 1 at the best: near-ties are mixed, not picked between.
+    pub near: f32,
 }
 
 impl Default for ClearParams {
@@ -551,6 +661,7 @@ impl Default for ClearParams {
             filled: 0.25,
             open: 21,
             lo: 0.15,
+            near: 0.8,
         }
     }
 }
@@ -564,7 +675,7 @@ impl Default for ClearParams {
 /// behind it, and what is behind it (rock, snow, sky) is near grey, so a
 /// difference of channels keeps the text and drops the texture. The one
 /// whose text stands highest over what is left of the background is the
-/// view.
+/// view, mixed with those that stand nearly as high ([`ClearParams::near`]).
 ///
 /// `channels`: the band's red, green and blue ([`Frame::patch_of`]);
 /// `ink`: its ink map, which says where the text is; `cols`: the columns
@@ -577,8 +688,26 @@ pub fn clear_view(
     cols: Range<usize>,
     p: &ClearParams,
 ) -> Option<Gray> {
+    let bg = channels.map(|c| Features::background(c, p.open));
+    clear_view_against(channels, [&bg[0], &bg[1], &bg[2]], ink, cols, p)
+}
+
+/// [`clear_view`] with each channel's background already known (an
+/// opening over about `p.open` px): the same band cut a fraction of a
+/// pixel aside stands on the same background.
+pub fn clear_view_against(
+    channels: [&Gray; 3],
+    backgrounds: [&Gray; 3],
+    ink: &Gray,
+    cols: Range<usize>,
+    p: &ClearParams,
+) -> Option<Gray> {
     let (w, h) = (ink.w, ink.h);
-    if channels.iter().any(|c| (c.w, c.h) != (w, h)) {
+    if channels
+        .iter()
+        .chain(&backgrounds)
+        .any(|c| (c.w, c.h) != (w, h))
+    {
         return None;
     }
     let cols = cols.start.min(w)..cols.end.min(w);
@@ -592,9 +721,10 @@ pub fn clear_view(
     if text.len() < 8 || behind.len() < 8 {
         return None;
     }
-    let clear: Vec<&Gray> = channels
+    let clear: Vec<(&Gray, &Gray)> = channels
         .into_iter()
-        .filter(|c| {
+        .zip(backgrounds)
+        .filter(|(c, _)| {
             let clipped = text.iter().filter(|&&i| c.v[i] >= p.clip).count();
             clipped as f32 <= p.clipped * text.len() as f32
         })
@@ -608,7 +738,9 @@ pub fn clear_view(
         v.sort_by(|a, b| b.total_cmp(a));
         v
     };
-    let mut best: Option<(f32, f32, Gray)> = None;
+    // every candidate that shows the text: how far its text stands over
+    // what is left of the background, its peak, and itself
+    let mut shown: Vec<(f32, f32, Gray)> = Vec::new();
     let mut offer = |over: Gray| {
         // the peak: the footprint's brightest tenth (stroke centres; the
         // rest of it is glow), against the brightest tenth of what is left
@@ -616,19 +748,17 @@ pub fn clear_view(
         let on = sorted(&over, &text);
         let (peak, half) = (on[on.len() / 10], on[on.len() / 2]);
         let rest = sorted(&over, &behind)[behind.len() / 10].max(0.02 * peak);
-        let shows = peak >= p.contrast && half >= p.filled * peak;
-        if shows && best.as_ref().is_none_or(|b| peak / rest > b.0) {
-            best = Some((peak / rest, peak, over));
+        if peak >= p.contrast && half >= p.filled * peak {
+            shown.push((peak / rest, peak, over));
         }
     };
-    for (i, a) in clear.iter().enumerate() {
-        let bg = a.min_filter(p.open).max_filter(p.open);
-        let mut over = (*a).clone();
+    for (i, &(a, bg)) in clear.iter().enumerate() {
+        let mut over = a.clone();
         for (v, b) in over.v.iter_mut().zip(&bg.v) {
             *v = (*v - b).max(0.0);
         }
         offer(over);
-        for b in clear.iter().skip(i + 1) {
+        for &(b, _) in clear.iter().skip(i + 1) {
             // the difference is flat behind the text: its median there is
             // the background
             let mut d = Gray::new(w, h);
@@ -642,8 +772,34 @@ pub fn clear_view(
             offer(d.map(|v| (mid - v).max(0.0)));
         }
     }
-    let (_, peak, over) = best?;
-    Some(over.map(|v| ((v / peak - p.lo) / (1.0 - p.lo)).clamp(0.0, 1.0)))
+    mixed(&shown, (w, h), p)
+}
+
+/// The candidates `shown` (how far its text stands over the background,
+/// its peak, itself) as one view, 0 to 1: the one whose text stands
+/// highest, joined by those that stand about as high
+/// ([`ClearParams::near`]), each the more the nearer it comes.
+///
+/// Two candidates often stand within a few percent of each other, and
+/// they can read a digit differently: picking one outright let a
+/// hundredth of a pixel of registration choose which, and with it the
+/// digit. Mixed, the view moves as little as its candidates do.
+fn mixed(shown: &[(f32, f32, Gray)], (w, h): (usize, usize), p: &ClearParams) -> Option<Gray> {
+    let top = shown.iter().map(|s| s.0).fold(0.0f32, f32::max);
+    let weight = |ratio: f32| ((ratio / top - p.near) / (1.0 - p.near)).max(0.0);
+    let mut out = Gray::new(w, h);
+    let mut sum = 0.0;
+    for (ratio, peak, over) in shown {
+        let k = weight(*ratio);
+        if k <= 0.0 {
+            continue;
+        }
+        sum += k;
+        for (o, v) in out.v.iter_mut().zip(&over.v) {
+            *o += k * ((v / peak - p.lo) / (1.0 - p.lo)).clamp(0.0, 1.0);
+        }
+    }
+    (sum > 0.0).then(|| out.map(|v| v / sum))
 }
 
 /// A text band as the whole range of its ink shows it, 0 (background) to
@@ -1105,9 +1261,9 @@ pub(crate) mod tests {
 
     #[test]
     fn filters_match_the_pixel_by_pixel_ones() {
-        for (w, h) in [(1, 1), (3, 2), (4, 9), (37, 23)] {
+        for (w, h) in [(1, 1), (3, 2), (4, 9), (37, 23), (90, 41)] {
             let g = noise(w, h, 7);
-            for k in [1, 3, 5, 7] {
+            for k in [1, 3, 4, 5, 7, 11, 21] {
                 assert_eq!(g.max_filter(k).v, filter_ref(&g, k, f32::max), "{w}x{h} k{k}");
                 assert_eq!(g.min_filter(k).v, filter_ref(&g, k, f32::min), "{w}x{h} k{k}");
             }
@@ -1203,6 +1359,50 @@ pub(crate) mod tests {
         // a neighbour's columns are not asked: outside `cols` there is no
         // footprint, and too little of one is no view
         assert!(clear_view([&r, &g, &b], &filled, 0..10, &p).is_none());
+    }
+
+    #[test]
+    fn near_tied_views_are_mixed_not_picked() {
+        let (cover, filled) = ring();
+        let p = ClearParams::default();
+        // two candidates that show the ring: one with its hole, one with
+        // it filled; as the second's text comes to stand higher than the
+        // first's, the hole fills in steps as small as the change
+        let hole = |second: f32| {
+            let shown = [(10.0, 1.0, cover.clone()), (second, 1.0, filled.clone())];
+            mixed(&shown, (40, 24), &p).unwrap().get(20, 12)
+        };
+        assert!(hole(7.0) < 0.01 && hole(14.0) > 0.99, "{} {}", hole(7.0), hole(14.0));
+        let mut last = hole(7.0);
+        for k in 1..=700 {
+            let now = hole(7.0 + k as f32 * 0.01);
+            assert!((now - last).abs() < 0.01, "{k}: {last} -> {now}");
+            last = now;
+        }
+        // tied, each counts alike
+        assert!((hole(10.0) - 0.5).abs() < 1e-6, "{}", hole(10.0));
+        // a view far below the top counts not at all
+        let shown = [(10.0, 1.0, cover.clone()), (5.0, 1.0, filled.clone())];
+        assert_eq!(mixed(&shown, (40, 24), &p).unwrap().get(20, 12), 0.0);
+        assert!(mixed(&[], (40, 24), &p).is_none());
+    }
+
+    #[test]
+    fn a_clear_view_against_its_own_backgrounds_is_the_clear_view() {
+        let (cover, filled) = ring();
+        let rock = noise(40, 24, 3).map(|v| 30.0 + 60.0 * v);
+        let on = |gain: f32, of: &Gray| {
+            let mut c = rock.clone();
+            for (v, k) in c.v.iter_mut().zip(&of.v) {
+                *v = (*v + gain * k).min(255.0);
+            }
+            c
+        };
+        let (r, g, b) = (on(400.0, &filled), on(120.0, &cover), on(60.0, &cover));
+        let p = ClearParams { open: 9, ..ClearParams::default() };
+        let bg = [&r, &g, &b].map(|c| Features::background(c, p.open));
+        let own = clear_view_against([&r, &g, &b], [&bg[0], &bg[1], &bg[2]], &filled, 0..40, &p);
+        assert_eq!(own.unwrap().v, clear_view([&r, &g, &b], &filled, 0..40, &p).unwrap().v);
     }
 
     #[test]

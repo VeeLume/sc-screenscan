@@ -338,15 +338,14 @@ pub struct View {
 /// **Not yet the readers' default.** The card faces the eye almost square
 /// on, so a FOV and an eye distance trade off as a pure scale: at 63.09°,
 /// −0.0202 reproduces the 65° stand-in to 0.15 px over the scan panel and
-/// the charge gauge. Yet even that view reads the labelled screenshots
-/// worse (row name 107 of 115 against 111, row percent 99 against 105,
-/// mass 27 against 28, a sure-and-wrong row name), and so does 65° with
-/// the eye moved 1 mm either way: the scan reader's fitted thresholds are
-/// tuned to the exact pixels of the 65° view (its templates are set at
-/// locate's text size rounded to 0.1 px). At −0.021 the 2026-12-09
-/// recording reads a little better (mass sure-and-wrong 5 → 4, row
-/// quality and row name 1 → 0) and the gauges the same. The readers move
-/// to [`Hud::player_view`] once the scan reader is retuned on it.
+/// the charge gauge, and the scan reader reads the two alike (`lab
+/// robust`). At −0.021 it reads the labelled screenshots and the
+/// 2026-12-09 recording as well as the stand-in or better, field by field,
+/// but for one instability on each (a near-white `1` its views take for a
+/// `4` on one screenshot, unsure): what is left that turns on the exact
+/// pixels is which glyph wins a near tie at the text size locate gives,
+/// rounded to 0.1 px. The readers stay on the stand-in until that is
+/// settled.
 pub const EYE_CORRECTIONS: &[(&str, f32)] = &[("DRAK_Golem", -0.021)];
 
 /// [`EYE_CORRECTIONS`]' value for `ship`; 0 for a ship not measured.

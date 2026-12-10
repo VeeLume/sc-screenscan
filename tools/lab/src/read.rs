@@ -13,7 +13,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use image::RgbaImage;
 use sc_screenscan::read::image::{Channel, Features};
-use sc_screenscan::read::scan::{PanelState, Policy, Read, ScanRead, Trace};
+use sc_screenscan::read::register::Registration;
+use sc_screenscan::read::scan::{PanelState, Policy, Read, ScanRead, ScanReader, Trace};
 use serde_json::Value;
 
 use crate::session::{Readers, Session, frame, times};
@@ -230,6 +231,72 @@ fn sheet(img: &RgbaImage, trace: &[Trace]) -> Result<RgbaImage> {
         y0 += value.h + 2;
     }
     Ok(out)
+}
+
+/// The map's scale (frame px per nominal px) at the middle of the labels
+/// that agree with it.
+pub fn scale(reg: &Registration) -> f32 {
+    let inliers: Vec<_> = reg.fits.iter().filter(|f| f.inlier).collect();
+    let n = inliers.len().max(1) as f32;
+    let mid = [0, 1].map(|k| inliers.iter().map(|f| f.nominal[k]).sum::<f32>() / n);
+    reg.local(mid).0
+}
+
+/// The labelled shots as one view reads them, for `lab robust`.
+#[derive(Default)]
+pub struct Shots {
+    score: Score,
+    pub labelled: u32,
+    pub registered: u32,
+    /// Per registered shot: the map's [`scale`] and its rms, px.
+    pub scales: Vec<f32>,
+    pub rms: Vec<f32>,
+    /// The tracked read of a shot with a panel, ms.
+    pub tracked: Vec<f32>,
+}
+
+impl Shots {
+    /// Scores one shot labelled `t` (mode `mining`, state `scanned`), read
+    /// cold and then tracked; the cold read and its trace.
+    pub fn shot(
+        &mut self,
+        reader: &ScanReader,
+        img: &RgbaImage,
+        t: &Value,
+    ) -> Result<(ScanRead, Vec<Trace>, Vec<String>)> {
+        let f = frame(img)?;
+        let mut trace = Vec::new();
+        let read = reader.read_traced(&f, None, Some(&mut trace));
+        if let Some(reg) = &read.registration {
+            let at = Instant::now();
+            let again = reader.read(&f, Some(reg));
+            if again.state == PanelState::Scanned {
+                self.tracked.push(at.elapsed().as_secs_f32() * 1e3);
+            }
+            self.scales.push(scale(reg));
+            self.rms.push(reg.rms());
+        }
+        self.labelled += 1;
+        self.registered += u32::from(read.registration.is_some());
+        let before = self.score.lines.len();
+        self.score.shot(t, &read);
+        let wrong = self.score.lines[before..].to_vec();
+        Ok((read, trace, wrong))
+    }
+
+    /// Per field: right, wrong, none, sure and wrong.
+    pub fn fields(&self) -> BTreeMap<&'static str, [u32; 4]> {
+        self.score
+            .fields
+            .iter()
+            .map(|(k, [c, _])| (*k, [c.right, c.wrong, c.of - c.right - c.wrong, c.sure_wrong]))
+            .collect()
+    }
+}
+
+/// Whether a truth entry is one `lab read` scores.
+pub fn scored(t: &Value) -> bool {
+    t["mode"] == "mining" && t["state"] == "scanned"
 }
 
 pub struct Args<'a> {
