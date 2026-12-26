@@ -1086,7 +1086,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "sc-discovery"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "aes",
  "cbc",
@@ -1102,7 +1102,7 @@ dependencies = [
 [[package]]
 name = "sc-extract"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "chrono",
  "encoding_rs",
@@ -1125,7 +1125,7 @@ dependencies = [
 [[package]]
 name = "sc-extract-generated"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "serde",
  "svarog-common",
@@ -1135,7 +1135,7 @@ dependencies = [
 [[package]]
 name = "sc-holotable"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-discovery",
  "sc-extract",
@@ -1150,7 +1150,7 @@ dependencies = [
 [[package]]
 name = "sc-items"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "sc-resources",
@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "sc-items-ship-components"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "sc-items",
@@ -1173,7 +1173,7 @@ dependencies = [
 [[package]]
 name = "sc-items-visuals"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "sc-items",
@@ -1184,7 +1184,7 @@ dependencies = [
 [[package]]
 name = "sc-manufacturers"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "serde",
@@ -1194,7 +1194,7 @@ dependencies = [
 [[package]]
 name = "sc-resources"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "serde",
@@ -1231,7 +1231,7 @@ dependencies = [
 [[package]]
 name = "sc-ui"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "serde",
@@ -1241,7 +1241,7 @@ dependencies = [
 [[package]]
 name = "sc-vehicles"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "sc-items",
@@ -1256,7 +1256,7 @@ dependencies = [
 [[package]]
 name = "sc-weapons"
 version = "0.0.0"
-source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.68.0#0d3a233417054020fe4781aec40904c101b8a044"
+source = "git+https://github.com/VeeLume/sc-holotable.git?tag=sc-holotable%2Fv0.69.0#ff0530f29f0fb3e289f62e013154d78842161c1d"
 dependencies = [
  "sc-extract",
  "sc-items",
